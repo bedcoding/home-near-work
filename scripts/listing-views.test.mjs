@@ -188,3 +188,25 @@ test('경매 매각 결과는 법원경매 매물의 건물 구분 값으로 매
   const byKey = new Map(plain(views.buildAuctionResultViews(['가상구'])).map((r) => [r.key, r.listingId]));
   assert.deepEqual(Object.fromEntries(byKey), { K1: 'courtauction:2', K2: null, K3: null });
 });
+
+test('최근에 처음 본 매물에만, 같은 집 키를 먼저 본 매물이 있으면 그 가장 이른 시각을 붙인다', async (t) => {
+  const store = memoryStore(t);
+  const ago = (hours) => new Date(Date.now() - hours * 3_600_000).toISOString();
+  const add = (id, key, at) => store.insertListing(id, listing('naver', id.split(':')[1]), key, 'sig', 9, null, null, at);
+  add('naver:1', 'spot-A', ago(24 * 30)); // 한 달 전에 처음 본 같은 자리 매물
+  add('naver:2', 'spot-A', ago(24 * 10));
+  add('naver:3', 'spot-A', ago(3)); // 다른 중개사가 같은 집을 또 올림
+  add('naver:4', 'spot-B', ago(3)); // 같은 자리 매물이 없는 새 집
+  add('naver:5', 'spot-C', ago(5));
+  add('naver:6', 'spot-C', ago(5)); // 같은 때 처음 본 둘은 행 번호가 앞선 쪽을 먼저 본 것으로 친다
+  add('naver:7', 'spot-D', ago(24 * 20));
+  add('naver:8', 'spot-D', ago(24 * 5)); // 처음 본 지 이틀이 넘은 매물에는 붙이지 않는다
+  const views = await loadViews(store);
+  const byId = new Map(plain(views.buildListingViews()).map((l) => [l.id, l.sameSpotSince ?? null]));
+  const first = (id) => store.db.prepare('SELECT first_seen_at AS at FROM listings WHERE id = ?').get(id).at;
+  assert.deepEqual(Object.fromEntries(byId), {
+    'naver:1': null, 'naver:2': null, 'naver:3': first('naver:1'), 'naver:4': null,
+    'naver:5': null, 'naver:6': first('naver:5'), 'naver:7': null, 'naver:8': null,
+  }, 'naver:3은 같은 자리 매물 중 가장 먼저 본 때(naver:1)를 받는다');
+  assert.ok(!views.buildListingViews().some((l) => l.id === 'naver:4' && 'sameSpotSince' in l), '없으면 칸을 아예 넣지 않는다');
+});

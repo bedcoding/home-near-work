@@ -13,6 +13,7 @@ import { dabangAddresses } from '../dabangAddress';
 import { looksSeen, markSeen } from '../marks';
 import { rentRate } from '../rentRate';
 import { distanceText, money, priceAmount, priceText, pyeong } from '../format';
+import { firstSeenLabel, firstSeenTitle, sameSpotLabel, sameSpotTitle } from '../freshness';
 import { mapPriceChangeLines } from '../mapPriceChange';
 import { pageSlots } from '../pageSlots';
 import { addWalkPin, ensureWalk, markDistances, moveWalkPin, pinCount, pinMax, removeWalkPin, renameWalkPin, setPinKind, walkPins, walkState } from '../walk';
@@ -30,6 +31,7 @@ import InfoModal from './InfoModal.vue';
 //   조금이라도 겹치면 지금 확대에서 한 표시로 묶고 대표 가격과 건수를 쓴다. 전월세 지도는 월세 최저와 전세금 또는 보증금 최저를 표시한다.
 //   회색(펼친 가격대 밖) 가격 표시도 색 표시와 겹치면 한 표시로 묶고, 올리면 보이는 글과 누르면 뜨는 창에서 회색 매물을 회색 바탕으로 가른다.
 //   새 수집 매물이 든 가격 표시는 상자 안 노란 셋째 줄로, 회색 동그라미는 노란 점으로, 나머지 동그라미는 노란 고리로 강조한다.
+//   같은 자리에 먼저 본 매물이 있는 새 매물(similarListingIds)은 강조하지 않고, 올리면 보이는 글과 창에 회색 이름표만 단다.
 //   옆에 목록이 있으면 누를 때 그 묶음 매물들을 reveal 이벤트로 알려 목록도 그 매물로 옮기게 한다.
 // - 매물 표시는 화면 근처에 있는 것만 그리고, 지도를 옮기거나 확대하면 바뀐 묶음만 갈아 끼운다(수천 건을 한꺼번에 다시 만들면 느려서).
 // - 역(흰 동그라미, 켜진 지역은 검은 동그라미)을 누르면 그 역 지역을 켜고 끈다(station 이벤트, 확대 12 이상에서 보임).
@@ -48,7 +50,10 @@ const props = withDefaults(
     /** 보일 매물 전체. 펼친 목록이 있으면 연하게, 없으면 보통으로 보인다. */
     background: ListingView[];
     rentalOptions?: ReadonlyMap<string, readonly PriceOption[]>;
+    /** 새 수집 매물(처음 수집한 지 24시간이 안 됐고 같은 자리에 먼저 본 매물이 없음). 노랗게 강조한다. */
     liveListingIds?: ReadonlySet<string>;
+    /** 처음 수집한 지 24시간이 안 됐지만 같은 자리에 먼저 본 매물이 있는 매물. 강조하지 않고 올리면 보이는 글과 창에 회색 이름표만 단다. */
+    similarListingIds?: ReadonlySet<string>;
     areas: Area[];
     selectedId: string | null;
     /** 옆에 매물 목록이 있으면 정보 창에 '목록에서 보기'를 둔다(지도 탭은 없음). */
@@ -332,17 +337,29 @@ function spots(): Spot[] {
   return out;
 }
 
+/**
+ * 올리면 보이는 글과 창의 매물 이름표 줄: 새 수집('N시간 전 첫 수집'), 신규, 같은 자리 예전 매물('11/20부터 있던 매물과 비슷') 순.
+ * 새 수집과 같은 자리 이름표는 24시간이 지나면 열려 있는 글에서도 지우도록 매물 번호를 달아 둔다(아래 liveListingIds 감시).
+ */
 function listingBadges(l: ListingView) {
   const live = props.liveListingIds?.has(l.id);
-  if (!live && !l.isNew) return null;
+  const similar = !live && l.sameSpotSince && props.similarListingIds?.has(l.id) ? l.sameSpotSince : null;
+  if (!live && !l.isNew && !similar) return null;
   const badges = document.createElement('span');
   badges.className = 'listing-map-badges';
   if (live) {
-    const chip = line('chip chip-live', '새 수집');
+    const chip = line('chip chip-live', firstSeenLabel(l.firstSeenAt));
+    chip.title = firstSeenTitle(l.firstSeenAt);
     chip.dataset.liveListingId = l.id;
     badges.appendChild(chip);
   }
   if (l.isNew) badges.appendChild(line('chip chip-new', '신규'));
+  if (similar) {
+    const chip = line('chip chip-muted', sameSpotLabel(similar));
+    chip.title = sameSpotTitle(l);
+    chip.dataset.similarListingId = l.id;
+    badges.appendChild(chip);
+  }
   return badges;
 }
 
@@ -2284,11 +2301,14 @@ watch(
 );
 // 환산 월세 전환율이 바뀌면(매물이나 기준금리가 바뀌어 카드 값이 바뀔 때) 대표 가격과 묶음 안 순서를 다시 낸다.
 watch(currentRate, () => drawDots(false));
-watch(() => props.liveListingIds, (ids) => {
+watch(() => [props.liveListingIds, props.similarListingIds] as const, ([live, similar]) => {
   // 지도 표시는 위 감시가 다시 그린다. 열려 있는 툴팁과 팝업도 수집한 지 24시간이 지난 매물의 배지를 지운다.
   for (const overlay of [hoveredListingPin?.getTooltip()?.getElement(), listingPopup?.getElement()]) {
     for (const chip of overlay?.querySelectorAll<HTMLElement>('[data-live-listing-id]') ?? []) {
-      if (!ids?.has(chip.dataset.liveListingId!)) chip.remove();
+      if (!live?.has(chip.dataset.liveListingId!)) chip.remove();
+    }
+    for (const chip of overlay?.querySelectorAll<HTMLElement>('[data-similar-listing-id]') ?? []) {
+      if (!similar?.has(chip.dataset.similarListingId!)) chip.remove();
     }
   }
 });
@@ -2390,7 +2410,7 @@ onBeforeUnmount(() => {
         <span><i style="background:#c48a0a"></i>관심</span>
         <span><i style="background:#1f5fbf"></i>나머지</span>
         <span title="이 대시보드에서 눌러 본 매물"><i class="seen-dot"></i>봤음</span>
-        <span v-if="liveListingIds?.size" title="처음 수집한 지 24시간이 안 된 매물 중 현재 필터와 지도 범위에 맞는 매물을 강조합니다.">
+        <span v-if="liveListingIds?.size" title="처음 수집한 지 24시간이 안 된 매물 중 현재 필터와 지도 범위에 맞는 매물을 강조합니다. 같은 자리에 먼저 본 매물이 있으면 빼고 셉니다.">
           <i class="live-dot"></i>{{ visibleLiveCount ? `최근 24시간 수집 ${visibleLiveCount}건 표시 중` : `최근 24시간 수집 ${liveListingIds.size}건, 현재 지도에는 0건` }}
         </span>
       </div>
@@ -2451,6 +2471,18 @@ onBeforeUnmount(() => {
               <b>새 수집</b>: 처음 수집한 지 24시간이 안 된 매물이 든 가격 표시는 가격 아래에 노란 '새 수집 N건' 줄이 붙습니다.
               가격 대신 동그라미로 보이는 확대에서는 동그라미를 노란 고리로 두릅니다. 가격대를 펼쳤을 때 회색으로 보이는 동그라미는
               고리 대신 노란 점(여러 건이면 노란 숫자 동그라미)으로 그립니다. 지도 아래 '최근 24시간 수집'의 건수는 지금 지도 범위에 든 새 수집 매물 수입니다.
+              올리면 보이는 글과 매물 카드에는 '3시간 전 첫 수집'처럼 처음 수집한 때가 노란 이름표로 붙습니다.
+            </dd>
+            <dt><b class="chip chip-muted">11/20부터 있던 매물과 비슷</b></dt>
+            <dd>
+              <b>새 수집에서 빼는 매물</b>: 같은 사이트에서 같은 건물(건물을 모르면 약 10m 안의 같은 자리), 같은 층, 같은 면적, 같은 거래 유형의 매물을
+              먼저 본 적이 있으면 새로 들어왔어도 노랗게 강조하지 않고 세지도 않습니다. 다른 중개사가 같은 집을 또 올렸거나, 번호를 바꿔 다시 올렸거나,
+              같은 층의 비슷한 옆 호실인 경우입니다. 대신 올리면 보이는 글과 매물 카드에 회색 이름표로 그 매물을 처음 본 날을 적습니다.
+            </dd>
+            <dt><b class="chip chip-muted">마지막 수집 11/28</b></dt>
+            <dd>
+              <b>마지막 수집</b>: 그 사이트를 더 최근에 모았는데 이 매물은 일주일 넘게 다시 잡히지 않았으면 매물 카드에 마지막으로 수집한 날을 적습니다.
+              그 뒤 조회가 이 자리를 돌지 않았거나(조회 범위, 가격 조건) 매물이 내려갔을 수 있습니다. 네이버 매물은 카드의 'N일 전 확인' 이름표로 봅니다.
             </dd>
           </dl>
         </template>

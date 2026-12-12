@@ -86,6 +86,9 @@ CREATE TABLE IF NOT EXISTS listings (
   seen_ref TEXT
 );
 CREATE INDEX IF NOT EXISTS listings_identity ON listings(identity_key);
+-- 같은 자리 예전 매물 찾기(sameSpotSince): 최근에 처음 본 매물만 고르고, 같은 집 키의 처음 본 시각은 색인만 읽는다.
+CREATE INDEX IF NOT EXISTS listings_first_seen ON listings(first_seen_at);
+CREATE INDEX IF NOT EXISTS listings_identity_seen ON listings(identity_key, first_seen_at);
 CREATE INDEX IF NOT EXISTS listings_source ON listings(source, status);
 CREATE TABLE IF NOT EXISTS price_history (
   listing_id TEXT NOT NULL,
@@ -1182,6 +1185,20 @@ const LISTING_VIEW_COLUMNS = `id, source, source_id, json_remove(data, '$.explai
 export function listingViewRows(range: RowRange = ALL_ROWS): ListingViewRow[] {
   const { sql, args } = rowRangeSql(range);
   return db.prepare(`SELECT ${LISTING_VIEW_COLUMNS} FROM listings${sql ? ` WHERE ${sql}` : ''} ORDER BY rowid`).all(...args) as ListingViewRow[];
+}
+
+/**
+ * since 뒤에 처음 본 매물마다, 같은 집 키(같은 사이트의 건물이나 좌표, 층, 면적, 거래 유형)인 다른 매물을 이 매물보다 먼저 처음 본 가장 이른 시각.
+ * 다른 중개사가 같은 집을 또 올렸거나, 번호를 바꿔 다시 올렸거나, 같은 층의 비슷한 옆 호실이면 생긴다. 먼저 본 매물이 없으면 넣지 않는다.
+ * 처음 본 시각이 같으면 행 번호가 앞선 매물을 먼저 본 것으로 친다.
+ */
+export function sameSpotSince(since: string): Map<string, string> {
+  const rows = db.prepare(
+    `SELECT l.id, (SELECT MIN(o.first_seen_at) FROM listings o WHERE o.identity_key = l.identity_key
+       AND (o.first_seen_at < l.first_seen_at OR (o.first_seen_at = l.first_seen_at AND o.rowid < l.rowid))) AS at
+     FROM listings l WHERE l.first_seen_at >= ?`,
+  ).all(since) as { id: string; at: string | null }[];
+  return new Map(rows.filter((r) => r.at != null).map((r) => [r.id, r.at!]));
 }
 
 /** 버림을 누른 매물의 행(listingViewRows와 같은 칸). 목록을 나눠 만들 때도 '버린 매물과 비슷함'은 모든 버린 매물과 견준다. */

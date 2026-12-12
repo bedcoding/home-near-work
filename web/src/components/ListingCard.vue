@@ -21,12 +21,16 @@ import CountTooltip from './CountTooltip.vue';
 import ZoneBanner from './ZoneBanner.vue';
 import { dabangAddressBusy, dabangAddressErrors, dabangAddresses, loadDabangAddress } from '../dabangAddress';
 import { looksSeen, markSeen, marksOf, NOTE_MAX, saveNote, setContacted } from '../marks';
+import { firstSeenLabel, firstSeenTitle, sameSpotLabel, sameSpotTitle, staleLabel, staleSeenAt, staleTitle } from '../freshness';
 
 const props = defineProps<{
   listing: ListingView;
   areas: Area[];
   selected: boolean;
+  /** 처음 수집한 지 24시간이 안 됐고 같은 자리에 먼저 본 매물이 없다('N시간 전 첫 수집' 노란 이름표) */
   liveCollected?: boolean;
+  /** 처음 수집한 지 24시간이 안 됐지만 같은 자리에 먼저 본 매물이 있다('11/20부터 있던 매물과 비슷' 회색 이름표) */
+  similarCollected?: boolean;
   /** 매각기일별로 묶어 보이는 곳(경매 탭)에서는 카드에 매각기일을 쓰지 않는다. */
   hideSaleDate?: boolean;
   /** 경매 탭: 감정가 × 지역 매각가율로 낸 예상 낙찰가(동이나 구 평균, 서울 평균) */
@@ -236,6 +240,9 @@ const extras = computed(() => {
  */
 const seenNaver = computed(() => (l.value.source === 'naver' ? l.value.lastSeenAt : null));
 
+/** 사이트를 더 최근에 모았는데 이 매물은 일주일 넘게 다시 잡히지 않았으면 그 마지막 수집 시각('마지막 수집 11/28' 이름표). 네이버는 위 이름표로 본다. */
+const staleAt = computed(() => staleSeenAt(l.value));
+
 // ---------- 고른 매물 카드(picked)에서만 쓰는 값 ----------
 
 /**
@@ -297,13 +304,13 @@ const plain = (label: string) => label.replace(/\s*↗$/, '');
         <div class="pc-top">
           <div class="pc-chips">
             <!--
-              이름표 순서: 새 수집, 색이 있는 이름표(신규, 가격 변동, 실거래, 주의, 관심, 문의함), 흐린 상태(별로, 버림 등),
-              마지막에 같은 모양의 회색 정보 이름표(유형, 방 구조, 무옵션, 경매 정보, 네이버 확인).
+              이름표 순서: 새 수집('N시간 전 첫 수집'), 색이 있는 이름표(신규, 가격 변동, 실거래, 주의, 관심, 문의함), 흐린 상태(별로, 버림, 마지막 수집 등),
+              마지막에 같은 모양의 회색 정보 이름표(같은 자리 예전 매물, 유형, 방 구조, 무옵션, 경매 정보, 네이버 확인).
               유형을 모르는 매물('모름')은 유형 이름표를 두지 않는다. '봤음'은 이 카드를 띄우는 순간 늘 켜져서 두지 않고,
               지도의 올리면 보이는 글과 매물 창의 사진 구석에 ✓로 보인다(OverviewMap.vue).
             -->
             <ZoneBanner v-if="zoneBanner && l.zone" part="banner" :listing="l" :key-set="zoneKeySet" />
-            <span v-if="liveCollected" class="chip chip-live" title="처음 수집한 지 24시간이 안 된 매물">새 수집</span>
+            <span v-if="liveCollected" class="chip chip-live" :title="firstSeenTitle(l.firstSeenAt)">{{ firstSeenLabel(l.firstSeenAt) }}</span>
             <span v-if="l.isNew" class="chip chip-new">신규</span>
             <!-- 바뀐 금액은 가격 바로 아래 줄에 쓴다(확인한 뒤에도 남는다). 여기에는 아직 확인하지 않은 변동의 이름표만 둔다. -->
             <span v-if="changeText" class="chip" :class="changeText.tone">{{ changeText.label }}</span>
@@ -320,6 +327,8 @@ const plain = (label: string) => label.replace(/\s*↗$/, '');
             <span v-if="l.relistedOf" class="chip chip-muted" :title="`원래 매물: ${l.relistedOf}`">재등록이라 숨김</span>
             <span v-else-if="l.verdict === 'discard'" class="chip chip-muted">버림</span>
             <span v-if="l.status === 'gone'" class="chip chip-muted">최근 조회에서 안 보임</span>
+            <span v-if="staleAt" class="chip chip-muted" :title="staleTitle(l)">{{ staleLabel(staleAt) }}</span>
+            <span v-if="similarCollected && l.sameSpotSince" class="chip chip-room" :title="sameSpotTitle(l)">{{ sameSpotLabel(l.sameSpotSince) }}</span>
             <span v-if="!room && kind !== 'unknown'" class="chip chip-kind" :class="kind" :title="l.buildingType ?? undefined">{{ KIND_LABEL[kind] }}</span>
             <span v-if="roomChip" class="chip chip-room">{{ roomChip }}</span>
             <span v-if="isNoOption(l)" class="chip chip-room" title="사이트가 준 옵션 목록이 비어 있거나 글에 '무옵션'이라고 적힌 집">무옵션</span>
@@ -530,8 +539,10 @@ const plain = (label: string) => label.replace(/\s*↗$/, '');
           <span class="chip loan-chip"><span v-for="x in loan.lights" :key="x.id" class="loan" :class="x.state"><i class="ld" />{{ x.name }}</span><span v-if="loan.cap" class="loan-cap">주담대 {{ eokText(loan.cap) }}</span></span>
         </CountTooltip>
         <span v-if="selected" class="selection-label">✓ 선택됨</span>
-        <span v-if="liveCollected" class="chip chip-live" title="처음 수집한 지 24시간이 안 된 매물">새 수집</span>
+        <span v-if="liveCollected" class="chip chip-live" :title="firstSeenTitle(l.firstSeenAt)">{{ firstSeenLabel(l.firstSeenAt) }}</span>
         <span v-if="l.isNew" class="chip chip-new">신규</span>
+        <span v-if="similarCollected && l.sameSpotSince" class="chip chip-room" :title="sameSpotTitle(l)">{{ sameSpotLabel(l.sameSpotSince) }}</span>
+        <span v-if="staleAt" class="chip chip-muted" :title="staleTitle(l)">{{ staleLabel(staleAt) }}</span>
         <span v-if="marks.contactedAt" class="chip chip-contact" :title="`${dateTime(marks.contactedAt)}에 문의함으로 표시`">📞 문의함</span>
         <span v-else-if="marks.seen" class="chip chip-viewed" :title="`이 대시보드에서 ${dateTime(l.seenAt!)}에 눌러 봄`">봤음</span>
         <template v-if="changeText">

@@ -27,6 +27,8 @@ const props = defineProps<{
   selectedId: string | null;
   panToSelected?: boolean;
   liveListingIds?: ReadonlySet<string>;
+  /** 처음 수집한 지 24시간이 안 됐지만 같은 자리에 먼저 본 매물이 있는 매물(노랗게 강조하지 않고 회색 이름표만 단다) */
+  similarListingIds?: ReadonlySet<string>;
 }>();
 /** 필터의 평범한 복사본. 매물 수만 건을 도는 계산은 props.filters(반응형) 대신 이것을 반복 밖에서 한 번 읽는다. */
 const filtersNow = computed(() => plainFilters(props.filters));
@@ -842,7 +844,7 @@ async function nudge(id: string, delta: number, e: KeyboardEvent) {
             >
               <ListingCard
                 picked :quiet="l.id !== pickedId" :class="{ out: isOutside(l) }" :listing="l" :areas="areas" :selected="l.id === selectedId"
-                :live-collected="liveListingIds?.has(l.id)" zone-banner
+                :live-collected="liveListingIds?.has(l.id)" :similar-collected="similarListingIds?.has(l.id)" zone-banner
                 @select="l.id === pickedId ? selectFromList(l) : pickFromGroup(l)" @open="emit('open', l)" @verdict="(v) => emit('verdict', l, v)"
                 @source="emit('source', l)" @raw="emit('raw', l)" @close="closePicked"
               />
@@ -916,7 +918,7 @@ async function nudge(id: string, delta: number, e: KeyboardEvent) {
         <OverviewMap
           ref="mapView"
           :listings="mapStrong" :background="mapBackground" :areas="areas" :selected-id="selectedId" :pan-to-selected="panToSelected" :fit-key="mapFitKey" view-key="overview"
-          :live-listing-ids="liveListingIds" :rental-options="mapRentalOptions"
+          :live-listing-ids="liveListingIds" :similar-listing-ids="similarListingIds" :rental-options="mapRentalOptions"
           @select="(l) => pick(l)" @reveal="(items) => pick(items[0], items)" @open="(l) => emit('open', l)" @area="(a) => emit('area', a)"
           @station="(s) => emit('station', s)"
         />

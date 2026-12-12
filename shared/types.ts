@@ -513,6 +513,12 @@ export interface ListingView extends Omit<NormalizedListing, 'explain' | 'buildi
   verdictReason: string | null;
   /** 확인하지 않은 '신규' 표시가 있다. */
   isNew: boolean;
+  /**
+   * 같은 사이트에서 같은 집 키(건물이나 좌표, 층, 면적, 거래 유형)인 다른 매물을 이 매물보다 먼저 처음 본 가장 이른 시각.
+   * 다른 중개사가 같은 집을 또 올렸거나 같은 층의 비슷한 옆 호실일 때 생긴다. 이런 매물은 '새 수집'으로 강조하지 않는다.
+   * 처음 본 지 이틀 안 된 매물에만 채운다(화면은 처음 본 지 하루 안 된 매물에만 쓴다).
+   */
+  sameSpotSince?: string;
   priceChange: { type: PriceChangeType; before: PriceOption[]; after: PriceOption[]; at: string } | null;
   /** 지도에서 다시 볼 수 있는 마지막 가격 변동 기록. 확인한 뒤에도 남는다. */
   latestPriceChange?: ListingView['priceChange'];

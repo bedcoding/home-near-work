@@ -404,6 +404,9 @@ function redevRef(source: string, l: NormalizedListing, zonesAt: ReturnType<type
   return at?.hits.length ? at : null;
 }
 
+/** 같은 자리 예전 매물(sameSpotSince)을 찾아 붙이는 기간: 처음 본 지 이만큼 안 된 매물 */
+const SAME_SPOT_DAYS = 2;
+
 /**
  * 매물 + 판정 + 확인하지 않은 변화를 화면용으로 합친다. range를 주면 그 행 번호 구간의 매물만 만든다(워커 여럿이 나눠 만들 때).
  * 구간마다 만든 것을 구간 순서대로 이으면 통째로 만든 것과 같다.
@@ -427,6 +430,8 @@ export function buildListingViews(range: store.RowRange = store.ALL_ROWS): Listi
   const notes = store.notesMap();
   const events = store.unackedEvents();
   const newIds = new Set(events.filter((e) => e.type === 'new').map((e) => e.listing_id));
+  // 화면은 처음 본 지 하루가 안 된 매물에만 쓰므로, 이틀 안에 처음 본 매물만 찾아 붙인다(받는 양을 줄이려고).
+  const sameSpot = store.sameSpotSince(new Date(Date.now() - SAME_SPOT_DAYS * 86_400_000).toISOString());
   const unreadPriceIds = new Set(events.filter(e => e.type.startsWith('price_')).map(e => e.id));
   const changes = new Map(store.latestPriceEvents().map(e => {
     const { before, after } = JSON.parse(e.detail!) as { before: PriceOption[]; after: PriceOption[] };
@@ -472,6 +477,7 @@ export function buildListingViews(range: store.RowRange = store.ALL_ROWS): Listi
       verdict: verdict?.verdict ?? null,
       verdictReason: reason,
       isNew: newIds.has(row.id),
+      ...(sameSpot.has(row.id) ? { sameSpotSince: sameSpot.get(row.id) } : {}),
       priceChange: price?.unread ? price.change : null,
       ...(price && !price.unread ? { latestPriceChange: price.change } : {}),
       seenAt: seen.get(row.id) ?? null,

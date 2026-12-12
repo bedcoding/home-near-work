@@ -15,6 +15,7 @@ import { isPick, NOTE_MAX, onMarks, picksOnly, touchMarks } from './marks';
 import { reloadZones, zonesNeedReload } from './redevZones';
 import { DEFAULT_FILTERS, FILTER_DEALS, filterJudge, loadFilters, passes, plainFilters, saveFilters, type Filters } from './filters';
 import { dateTime, radiusText } from './format';
+import { collectedSince, DAY_MS, latestBySite, sameLatest, siteLatest } from './freshness';
 import { primaryAreas, selectedArea } from '../../shared/regions';
 import { keyedMemo } from '../../shared/memo';
 import { looksSimilar } from '../../shared/similar';
@@ -575,25 +576,33 @@ const hiddenCount = computed(() => {
 /** 매물 목록을 받는 중인 요청 수와, 한 번이라도 다 받았는지(처음에는 0건이 아니라 불러오는 중으로 보인다) */
 const listingsLoading = ref(0);
 const listingsLoaded = ref(false);
-const DAY_MS = 24 * 60 * 60 * 1000;
 const MINUTE_MS = 60 * 1000;
 /**
  * '새 수집'으로 치는 기준 시각: 지금부터 24시간 전. 날짜로 끊으면 밤늦게 모은 매물의 표시가 자정에 한꺼번에 사라진다.
  * 분 단위로 끊어, 폴링할 때마다 기준이 바뀌어 매물 전체를 다시 훑고 지도 고리를 다시 그리지 않게 한다.
+ * 카드와 지도의 'N시간 전 첫 수집' 글자도 이 값을 쓰므로 공용 값(freshness.ts)에 둔다.
  */
 function collectedCutoff() {
   return Math.floor(Date.now() / MINUTE_MS) * MINUTE_MS - DAY_MS;
 }
-const collectedSince = ref(collectedCutoff());
-// 최초 수집 시각을 기준으로 새로고침 뒤에도 처음 수집한 지 24시간이 안 된 매물을 강조한다.
-const liveListingIds = computed(() => {
+collectedSince.value = collectedCutoff();
+/**
+ * 처음 수집한 지 24시간이 안 된 매물을 둘로 나눈다(새로고침 뒤에도 최초 수집 시각으로 다시 낸다).
+ * live는 같은 자리에 먼저 본 매물이 없는 매물로, 지도와 카드에서 노랗게 강조한다.
+ * similar는 같은 사이트에서 같은 자리, 층, 면적, 거래 유형의 매물을 먼저 본 적이 있는 매물(sameSpotSince)로, 강조하지 않고 회색 이름표만 단다.
+ */
+const recentListings = computed(() => {
   const since = collectedSince.value;
-  const ids = new Set<string>();
+  const live = new Set<string>();
+  const similar = new Set<string>();
   for (const listing of homes.value) {
-    if (Date.parse(listing.firstSeenAt) >= since) ids.add(listing.id);
+    if (!(Date.parse(listing.firstSeenAt) >= since)) continue;
+    (listing.sameSpotSince ? similar : live).add(listing.id);
   }
-  return ids;
+  return { live, similar };
 });
+const liveListingIds = computed(() => recentListings.value.live);
+const similarListingIds = computed(() => recentListings.value.similar);
 
 async function refreshState() {
   collectedSince.value = collectedCutoff();
@@ -606,6 +615,9 @@ async function refreshListings() {
   try {
     listings.value = await listingsSync(() => listings.value);
     collectedSince.value = collectedCutoff();
+    // 카드의 '마지막 수집' 이름표가 견줄 사이트별 가장 최근 수집 시각. 바뀌지 않았으면 카드를 다시 그리지 않게 그대로 둔다.
+    const latest = latestBySite(listings.value);
+    if (!sameLatest(latest, siteLatest.value)) siteLatest.value = latest;
     listingsLoaded.value = true;
   } finally {
     listingsLoading.value -= 1;
@@ -1449,7 +1461,7 @@ const filterUse = computed<string[] | 'all'>(() => {
 
       <template v-if="tab === 'overview'">
         <Overview
-          ref="overview" :listings="homes" :live-listing-ids="liveListingIds" :filters="filters" :areas="areas" :selected-id="selectedId" :pan-to-selected="panToSelected"
+          ref="overview" :listings="homes" :live-listing-ids="liveListingIds" :similar-listing-ids="similarListingIds" :filters="filters" :areas="areas" :selected-id="selectedId" :pan-to-selected="panToSelected"
           @visible="setOverviewVisible" @select="(l) => (selectListing(l), scrollToSelected())" @open="openOriginal" @verdict="setVerdict"
           @source="showSource" @raw="showRaw" @areas="(ids) => (filters.areaIds = ids)" @deals="(d) => (filters.deals = d)" @station="toggleStation"
           @area="turnOffArea"

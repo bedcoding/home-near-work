@@ -259,6 +259,22 @@ test('새 수집 기준은 분 단위로만 바뀌어 폴링마다 강조 목록
   assert.deepEqual([...h.app.liveListingIds.value], ['a']);
 });
 
+test('같은 자리에 먼저 본 매물이 있는 새 매물은 새 수집에서 빼고 비슷한 매물로 따로 모은다', async (t) => {
+  const h = appHarness(t);
+  h.data.listings = [
+    listing('fresh', { firstSeenAt: WITHIN_DAY }),
+    listing('again', { firstSeenAt: WITHIN_DAY, sameSpotSince: '2026-11-01T00:00:00.000Z', lat: 37.6 }),
+    listing('old-again', { firstSeenAt: '2026-11-11T00:00:00.000Z', sameSpotSince: '2026-11-01T00:00:00.000Z', lat: 37.7 }),
+  ];
+  await h.mount();
+  assert.deepEqual([...h.app.liveListingIds.value], ['fresh']);
+  assert.deepEqual([...h.app.similarListingIds.value], ['again'], '처음 본 지 24시간이 지난 매물은 비슷한 매물로도 세지 않는다');
+  h.advance(18 * 60 * 60 * 1000);
+  await h.app.poll();
+  assert.deepEqual([...h.app.liveListingIds.value], []);
+  assert.deepEqual([...h.app.similarListingIds.value], []);
+});
+
 /** 시험의 지금(2026-11-13T09:00Z)보다 18시간 전: 처음 수집한 지 24시간이 안 된 시각 */
 const WITHIN_DAY = '2026-11-12T15:00:00.000Z';
 /** 화면 계산에 필요한 칸만 채운 가짜 매물(같은 자리, 같은 층, 같은 면적이면 서로 '비슷'하다) */
