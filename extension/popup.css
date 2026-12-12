@@ -27,6 +27,12 @@ h2 { margin: 12px 0 4px; font-size: 13px; color: var(--muted); }
 .collect input { width:17px; height:17px; } .collect progress { width:100%; margin:10px 0; }
 .collect p { margin:5px 0; } .collect-actions { display:flex; flex-wrap:wrap; gap:6px; margin:10px 0; }
 .collect-actions button { font-size:12px; } #collect-detail { overflow-wrap:anywhere; }
+.collect-control:not([hidden]) { display:inline-flex; align-items:center; justify-content:center; gap:6px; padding:0 10px; }
+.run-symbol { display:inline-block; width:10px; height:10px; flex:none; }
+.pause-symbol { background:linear-gradient(to right,currentColor 0 35%,transparent 35% 65%,currentColor 65%); }
+.play-symbol { background:currentColor; clip-path:polygon(0 0,100% 50%,0 100%); }
+.stop-symbol { background:currentColor; border-radius:1px; }
+#collect-stop:not(:disabled) { color:#b74757; border-color:#b74757; background:#fbecef; }
 #collect-error { color:#ac3921; } #collect-counts, #collect-log { font-size:12px; }
 #collect-log { padding-left:20px; max-height:150px; overflow-y:auto; } #collect-log li { display:list-item; padding:4px 0; border:0; }
 .collect-results li { display:block; padding:7px 0; font-size:12px; overflow-wrap:anywhere; }

@@ -4,12 +4,12 @@
   let areas = [], selected = new Set(), pending = false, state = null;
   let filterContext = null, reading = false, filterError = '';
   let sources = [], sourceId = null;
-  const status = { running: '수집 중', paused: '수집 중단됨', done: '수집 종료' };
+  const status = { running: '수집 중', paused: '일시중지', done: '수집 종료' };
   const fail = message => { el('error').textContent = message; el('error').hidden = !message; };
   function paint() {
     const running = state?.status === 'running';
-    el('start').disabled = pending || running || reading || !selected.size || !filterContext;
-    el('start').textContent = pending ? '요청 처리 중입니다' : running ? '수집 진행 중' : reading ? '필터 확인 중입니다' : !sourceId ? '네이버 탭 선택 후 수집 가능' : !filterContext ? '필터 확인 후 수집 가능' : !selected.size ? '수집할 지역을 선택하세요' : '현재 필터로 선택 지역 수집';
+    el('start').disabled = pending || running || reading || !!state?.pendingSave || !selected.size || !filterContext;
+    el('start').textContent = pending ? '요청 처리 중입니다' : running ? '수집 진행 중' : state?.pendingSave ? '이전 조회의 수신 응답 저장 중' : reading ? '필터 확인 중입니다' : !sourceId ? '네이버 탭 선택 후 수집 가능' : !filterContext ? '필터 확인 후 수집 가능' : !selected.size ? '수집할 지역을 선택하세요' : '현재 필터로 선택 지역 수집';
     el('source').disabled = pending || reading || running || !sources.length;
     el('source-refresh').disabled = pending || reading || running;
     el('filter-read').disabled = pending || reading || running || !sourceId;
@@ -39,9 +39,9 @@
     const active = allJobs[state.index];
     const current = jobs.includes(active) ? active : null, proof = current?.receipt?.naverCoverage;
     el('counts').textContent = `응답 ${jobs.reduce((sum,j) => sum + (j.receipt?.responses || 0),0)}개, 저장 처리 ${total}건${proof ? `, 현재 ${proof.pages}페이지, ${proof.received}/${proof.total ?? '?'}건` : ''}`;
-    el('detail').textContent = current ? `${current.areaName}, ${current.note || state.detail || '준비 중'}` : state.status === 'done' && complete < jobs.length ? '일부 확인 또는 실패한 지역이 있습니다. 로그를 확인하고 미확인 지역을 다시 수집하세요.' : state.detail || '';
-    if (!pinned) el('detail').textContent = '이전 조회에는 필터가 저장되지 않았습니다. 현재 필터를 확인한 뒤 새 수집을 시작해 주세요.';
-    else el('run').textContent += `, 저장한 필터: ${HNW_NAVER_LEDGER.summary(jobs[0].naverScope.filter)}`;
+    el('detail').textContent = state.stopped ? state.detail || '조회를 종료했습니다.' : current ? `${current.areaName}, ${current.note || state.detail || '준비 중'}` : state.status === 'done' && complete < jobs.length ? '일부 확인 또는 실패한 지역이 있습니다. 로그를 확인하고 미확인 지역을 다시 수집하세요.' : state.detail || '';
+    if (!pinned && !state.stopped) el('detail').textContent = '이전 조회에는 필터가 저장되지 않았습니다. 현재 필터를 확인한 뒤 새 수집을 시작해 주세요.';
+    if (pinned) el('run').textContent += `, 저장한 필터: ${HNW_NAVER_LEDGER.summary(jobs[0].naverScope.filter)}`;
     el('results').textContent = '';
     for (const job of jobs) {
       const li = document.createElement('li'), coverage = job.receipt?.naverCoverage;
@@ -49,12 +49,13 @@
       el('results').appendChild(li);
     }
     el('pause').hidden = !running; el('resume').hidden = state.status !== 'paused' || !pinned;
+    el('stop').hidden = !running && state.status !== 'paused';
     el('retry').hidden = running || !pinned || !jobs.some(j => ['partial','failed','needs-input'].includes(j.status));
-    for (const id of ['pause','resume','retry']) el(id).disabled = pending;
+    for (const id of ['pause','resume','stop','retry']) el(id).disabled = pending || !!state.pendingSave;
     el('log').textContent = '';
     for (const event of [...(state.logs || [])].reverse().filter(event => event.site === 'naver' && jobs.includes(allJobs[event.jobIndex]) || event.jobIndex == null && jobs.length === allJobs.length).slice(0,12)) {
       const li = document.createElement('li'), job = allJobs[event.jobIndex];
-      const label = {open:'페이지 열기',connected:'페이지 연결',received:'목록 수신',saved:'서버 저장 확인',action:'목록 탐색',waiting:'응답 대기','job-end':'지역 조회 종료',pause:'중단',done:'순회 종료',error:'오류'}[event.code] || event.code;
+      const label = {open:'페이지 열기',connected:'페이지 연결',received:'목록 수신',saved:'서버 저장 확인',action:'목록 탐색',waiting:'응답 대기','job-end':'지역 조회 종료',pause:'일시중지',done:'순회 종료',error:'오류'}[event.code] || event.code;
       li.textContent = `${new Date(event.at).toLocaleTimeString('ko-KR',{hour12:false})} ${job?.areaName || ''} ${label}${event.listings != null ? `, 저장 처리 ${event.listings}건` : ''}`;
       el('log').appendChild(li);
     }
@@ -78,7 +79,9 @@
   }
   async function send(command) {
     if (pending) return;
-    if (command === 'start' && (!filterContext || !selected.size || reading || state?.status === 'running')) return;
+    if (command === 'start' && (!filterContext || !selected.size || reading || state?.status === 'running' || state?.pendingSave)) return;
+    if (command === 'stop' && !['running','paused'].includes(state?.status)) return;
+    if (command === 'retry' && state?.pendingSave) return;
     pending = true; fail(''); paint();
     try {
       const response = await chrome.runtime.sendMessage({ type:'browse-command', command,
@@ -133,7 +136,7 @@
   el('source-refresh').addEventListener('click',()=>void loadSources());
   el('filter-read').addEventListener('click',()=>void readFilter());
   el('start').addEventListener('click', () => void send('start'));
-  for (const command of ['pause','resume','retry']) el(command).addEventListener('click', () => void send(command));
+  for (const command of ['pause','resume','stop','retry']) el(command).addEventListener('click', () => void send(command));
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
     if (changes[STATE_KEY]) { state = changes[STATE_KEY].newValue || null; paint(); }

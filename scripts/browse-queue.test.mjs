@@ -514,6 +514,61 @@ test('an acknowledged-but-lost response retries its original batch without dupli
   assert.equal(h.navigations.at(-1).reload, true);
 });
 
+test('stopping a running or paused tour preserves finished jobs and begins a new tour from the first selection', async () => {
+  for (const paused of [false, true]) {
+    const h = harness();
+    const areas = [AREA, { ...AREA, name: '예시 지역 2', lat: 35.2 }, { ...AREA, name: '예시 지역 3', lat: 35.3 }];
+    await h.start(['dabang'], areas);
+    // Simulate a verified earlier job and two unfinished jobs.
+    const previous = h.saved[KEY].jobs[0];
+    previous.status = 'complete';
+    previous.receipt = { responses: 2, listings: 4, newCount: 0, changedCount: 0 };
+    h.saved[KEY].index = 1;
+    await h.api.tick(); await h.bind(); await h.capture();
+    if (paused) await h.command('pause');
+    const id = h.saved[KEY].id;
+    await h.command('stop');
+    assert.equal(h.saved[KEY].status, 'done');
+    assert.equal(h.saved[KEY].stopped, true);
+    assert.equal(h.saved[KEY].pendingSave, true);
+    assert.deepEqual(h.saved[KEY].jobs.map(job => job.status), ['complete', 'partial', 'needs-input']);
+    assert.equal(h.pending().length, 1);
+    const calls = h.pageCalls();
+    const navigations = h.navigations.length;
+    await h.capture();
+    await h.api.tick();
+    assert.equal(h.pending().length, 0);
+    assert.equal(h.saved[KEY].pendingSave, false);
+    assert.equal(h.saved[KEY].jobs[0].receipt.listings, 4);
+    assert.equal(h.saved[KEY].jobs[1].receipt.listings, 2);
+    assert.equal(h.pageCalls(), calls);
+    assert.equal(h.navigations.length, navigations);
+    await assert.rejects(h.command('resume'), /종료한 조회/);
+    await h.start(['dabang'], areas);
+    assert.notEqual(h.saved[KEY].id, id);
+    assert.equal(h.saved[KEY].index, 0);
+    assert.equal(h.saved[KEY].jobs[0].status, 'running');
+    assert.equal(h.saved[KEY].stopped, undefined);
+  }
+});
+
+test('ending a tour with unsaved responses keeps it stopped while automatic storage retries', async () => {
+  const h = harness(); await h.start(); await h.bind(); await h.capture();
+  h.setOffline(true);
+  await h.command('stop');
+  await h.api.tick();
+  assert.equal(h.saved[KEY].status, 'done');
+  assert.equal(h.saved[KEY].pendingSave, true);
+  assert.equal(h.pending().length, 1);
+  await assert.rejects(h.command('start', { sites: ['dabang'], areas: [AREA] }), /저장 중/);
+  h.setOffline(false);
+  await h.api.tick();
+  assert.equal(h.saved[KEY].status, 'done');
+  assert.equal(h.saved[KEY].pendingSave, false);
+  assert.equal(h.saved[KEY].jobs[0].receipt.listings, 2);
+  assert.equal(h.pageCalls(), 0);
+});
+
 test('unrelated tabs, old documents, wrong sites and unrelated responses cannot enter the tour outbox', async () => {
   const h = harness(); await h.start(); await h.bind();
   const job = h.saved[KEY].jobs[0];

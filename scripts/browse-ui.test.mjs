@@ -158,6 +158,30 @@ test('중단 상태를 복구하고 이어하기하며 패널 종료 시 폴링�
   assert.equal(h.listeners.size, 0);
 });
 
+test('필터를 읽지 못해도 종료할 수 있고 수신 응답 저장 후 다시 시작할 수 있다', async (t) => {
+  const h = harness(t, { version: '0.8.36', browse: true, sites: ['naver'] });
+  await h.ready;
+  h.receive({ state: state([job('running')], 'paused') });
+  assert.equal(h.app.canStart.value, false);
+  assert.equal(h.app.canStop.value, true);
+  h.app.command('stop');
+  const sent = h.messages.at(-1).data;
+  assert.equal(sent.command, 'stop');
+  assert.equal(h.app.canStop.value, false);
+  const done = { ...state([job('partial')]), updatedAt: 2, phase: 'done', stopped: true, pendingSave: true };
+  h.receive({ state: done, requestId: sent.requestId, requestType: 'browse-command' });
+  assert.equal(h.app.progressTitle.value, '조회를 종료했습니다');
+  h.app.loadNaverTabs();
+  await readNaver(h);
+  assert.equal(h.app.canStart.value, false);
+  h.receive({ state: { ...done, updatedAt: 3, pendingSave: false } });
+  assert.equal(h.app.canStart.value, true);
+  assert.equal(h.app.canStop.value, false);
+  h.app.command('start');
+  assert.equal(h.messages.at(-1).data.command, 'start');
+  assert.deepEqual(h.messages.at(-1).data.areas, [sentRegion(1), sentRegion(2)]);
+});
+
 test('꺼진 지역은 선택에서 빠지고 순회를 지원하지 않는 확장으로는 실행하지 않는다', async (t) => {
   const h = harness(t);
   await prepared(h);

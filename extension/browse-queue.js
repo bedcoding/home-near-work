@@ -9,6 +9,9 @@ const HNW_BROWSE = (() => {
   const LISTINGS = ['naver', 'dabang', 'zigbang', 'daangn'];
   const DAANGN_GENERAL_ONLY = '당근부동산은 일반 조회에서 수집합니다.';
   const DAANGN_SCROLL_DELAY_MS = 10000;
+  const STOPPED_DETAIL = '조회를 종료했습니다. 새 조회를 시작할 수 있습니다.';
+  const STOPPED_SAVING = '조회를 종료했습니다. 받은 응답을 저장하는 중입니다. 저장이 끝나면 새 조회를 시작할 수 있습니다.';
+  const STOPPED_SAVE_ERROR = '조회를 종료했습니다. 저장하지 못한 응답은 보관 중입니다. 서버에 연결되면 다시 저장합니다.';
   let serial = Promise.resolve();
   let timer;
   let timerAt = 0;
@@ -520,6 +523,11 @@ const HNW_BROWSE = (() => {
     try {
       if (!(await flushOutbox(state))) { schedule(); return; }
     } catch {
+      if (state.status === 'done' && state.stopped) {
+        phase(state, 'done', STOPPED_SAVE_ERROR);
+        await save(state);
+        return;
+      }
       state.status = 'paused';
       const job = state.jobs[state.index];
       if (job) job.note = '대시보드에 저장하지 못해 응답을 보관 중입니다. 서버 연결을 확인한 뒤 이어하기를 눌러 주세요.';
@@ -527,7 +535,15 @@ const HNW_BROWSE = (() => {
       await save(state);
       return;
     }
-    if (state.status !== 'running') { await chrome.alarms.clear(ALARM); return; }
+    if (state.status !== 'running') {
+      if (state.stopped && state.pendingSave) {
+        state.pendingSave = false;
+        phase(state, 'done', STOPPED_DETAIL);
+        await save(state);
+      }
+      await chrome.alarms.clear(ALARM);
+      return;
+    }
     while (state.index < state.jobs.length && !['pending', 'running'].includes(state.jobs[state.index].status)) state.index += 1;
     if (state.index >= state.jobs.length) {
       state.status = 'done';
@@ -702,6 +718,13 @@ const HNW_BROWSE = (() => {
     try { await step(); } catch (e) {
       const state = await read();
       if (state) {
+        if (state.status === 'done' && state.stopped) {
+          if (state.pendingSave) {
+            phase(state, 'done', STOPPED_SAVE_ERROR);
+            await save(state);
+          }
+          return;
+        }
         state.status = 'paused';
         const job = state.jobs[state.index];
         if (job) job.note = `순회를 멈췄습니다: ${String(e?.message || e).slice(0, 180)}`;
@@ -715,6 +738,7 @@ const HNW_BROWSE = (() => {
     if (message.command === 'start') {
       if (state?.status === 'running') throw new Error('이미 지역 순회가 진행 중입니다.');
       if ((await keys()).length && state?.status === 'paused' && message.sites?.includes('naver') && state.jobs?.some(job=>job.site==='naver'&&!job.naverScope?.filter)) await flushOutbox(state);
+      if (state?.stopped && state.pendingSave) throw new Error('종료한 조회에서 받은 응답을 저장 중입니다. 저장이 끝나면 새 조회를 시작해 주세요.');
       if ((await keys()).length) throw new Error('보관 중인 응답이 있습니다. 이어하기로 먼저 저장해 주세요.');
       if (!Array.isArray(message.areas) || !message.areas.length || message.areas.length > 100) throw new Error('조회할 지역을 1~100곳 골라 주세요.');
       const id = crypto.randomUUID();
@@ -740,14 +764,27 @@ const HNW_BROWSE = (() => {
       }
     } else if (message.command === 'pause') {
       if (state?.status === 'running') {
-        state.status = 'paused'; phase(state, 'paused', '사용자가 조회를 중단했습니다.', 'pause');
+        state.status = 'paused'; phase(state, 'paused', '사용자가 조회를 일시중지했습니다.', 'pause');
       }
+    } else if (message.command === 'stop') {
+      if (!state || state.status === 'done') return state;
+      for (const job of state.jobs) {
+        if (job.status !== 'running' && job.status !== 'pending') continue;
+        job.status = job.received || job.receipt?.responses ? 'partial' : 'needs-input';
+        job.note = '사용자가 조회를 종료했습니다.';
+      }
+      state.status = 'done';
+      state.stopped = true;
+      state.pendingSave = (await keys()).length > 0;
+      phase(state, 'done', state.pendingSave ? STOPPED_SAVING : STOPPED_DETAIL, 'done');
     } else if (message.command === 'resume' || message.command === 'retry') {
       if (!state) throw new Error('이어갈 지역 순회가 없습니다.');
       if (state.status === 'running') throw new Error('진행 중인 순회를 먼저 중단해 주세요.');
       if (!state.jobs.length) throw new Error('조회 준비가 완료되지 않았습니다. 선택한 조건으로 새 순회를 시작해 주세요.');
+      if (message.command === 'resume' && state.status !== 'paused') throw new Error('이미 종료한 조회입니다. 새 조회를 시작해 주세요.');
       if (state.jobs.some(job=>job.site==='naver'&&!job.naverScope?.filter)) throw new Error('이전 조회에는 필터가 저장되지 않았습니다. 현재 필터로 새 수집을 시작해 주세요.');
       if (message.command === 'retry') {
+        if (state.stopped && state.pendingSave) throw new Error('종료한 조회에서 받은 응답을 저장 중입니다. 저장이 끝난 뒤 다시 조회해 주세요.');
         if ((await keys()).length) throw new Error('보관된 응답부터 이어하기로 저장해 주세요.');
         const retryable = state.jobs.filter(job => ['failed', 'partial', 'needs-input'].includes(job.status));
         if (retryable.length && retryable.every(job => job.site === 'daangn')) throw new Error(DAANGN_GENERAL_ONLY);
@@ -779,14 +816,21 @@ const HNW_BROWSE = (() => {
         try { await chrome.tabs.get(state.tabId); } catch { state.tabId = null; }
       }
       delete state.automaticRequestId;
+      delete state.stopped;
+      delete state.pendingSave;
       state.status = 'running';
       phase(state, 'opening', message.command === 'retry' ? '미확인 작업을 다시 준비했습니다.' : '중단한 조회를 이어갑니다.', message.command === 'retry' ? 'retry' : 'resume');
     } else throw new Error('알 수 없는 순회 명령입니다.');
     if (state) {
       await save(state);
-      if (state.status === 'running') {
+      if (state.status === 'running' || state.stopped && state.pendingSave) {
         await chrome.alarms.create(ALARM, { periodInMinutes: 0.5 });
-        schedule();
+        schedule(state.stopped ? 0 : 3000);
+      } else if (state.stopped) {
+        if (timer) clearTimeout(timer);
+        timer = null;
+        timerAt = 0;
+        await chrome.alarms.clear(ALARM);
       }
     }
     return state;
@@ -827,7 +871,7 @@ const HNW_BROWSE = (() => {
         phase(state, 'error', '준비 중 확장이 다시 시작됐습니다. 선택한 조건으로 새 순회를 시작해 주세요.', 'recovered');
         await save(state);
         return;
-      } else if (state.status === 'running' || (await keys()).length) {
+      } else if (state.status === 'running' || state.pendingSave || (await keys()).length) {
         record(state, 'recovered');
         await save(state);
       } else { report(state); return; }
@@ -853,7 +897,7 @@ const HNW_BROWSE = (() => {
       if (state.status === 'running') state.status = 'paused';
       state.tabId = null;
       const job = state.jobs[state.index];
-      if (job) job.note = '브라우저가 다시 시작되었습니다. 이어하기를 눌러 주세요.';
+      if (job && state.status === 'paused') job.note = '브라우저가 다시 시작되었습니다. 이어하기를 눌러 주세요.';
       if (state.status === 'paused') phase(state, 'paused', '브라우저가 다시 시작되었습니다. 이어하기를 눌러 주세요.', 'recovered');
       await save(state);
     }

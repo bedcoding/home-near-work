@@ -24,7 +24,9 @@ async function popup({offline=false,filterUnavailable=false,tabs=[{id:99,title:'
   const chrome={storage:{local:{get:async key=>({[key]:saved[key]}),set:async value=>Object.assign(saved,value)},onChanged:{addListener:fn=>{onChange=fn;}}},
     runtime:{sendMessage:async message=>{if(message.type==='naver-filter-tabs')return {tabs};
       if(message.type==='naver-filter-state'){filterReads.push(message.tabId);return filterUnavailable?{error:'Refresh the source list'}:{context:{key:'synthetic-filter-key',filter:selectedFilter,summary:ledger.summary(selectedFilter)}};}
-      messages.push(structuredClone(message)); if(offline)throw new Error('Synthetic connection failure'); return {state:{status:'running',jobs:message.areas.map(a=>({areaName:a.name,site:'naver',naverScope:{kind:'naver-region',filter:selectedFilter},status:'pending'})),index:0}};}}};
+      messages.push(structuredClone(message)); if(offline)throw new Error('Synthetic connection failure');
+      if(message.command==='stop')return {state:{status:'done',stopped:true,pendingSave:true,jobs:[{areaName:'가상구',site:'naver',naverScope:{kind:'naver-region',filter:selectedFilter},status:'partial'}],index:0}};
+      return {state:{status:'running',jobs:message.areas.map(a=>({areaName:a.name,site:'naver',naverScope:{kind:'naver-region',filter:selectedFilter},status:'pending'})),index:0}};}}};
   vm.runInNewContext(source,{document:{getElementById:id=>{assert.ok(elements.has(id),id);return elements.get(id);},createElement:()=>new Element()},chrome,hnwReadAreas:async()=>areas,HNW_NAVER_LEDGER:ledger,Date,Set,setTimeout,clearTimeout});
   await settle();
   return {el:id=>elements.get(`collect-${id}`),messages,filterReads,saved,change:state=>onChange({'hnw-browse-state':{newValue:state}},'local')};
@@ -99,4 +101,18 @@ test('popup start failure restores controls and displays the worker error',async
   const p=await popup({offline:true}); p.el('start').listeners.click(); await settle();
   assert.equal(p.el('start').disabled,false); assert.equal(p.el('error').hidden,false);
   assert.match(p.el('error').textContent,/Synthetic connection failure/);
+});
+
+test('popup can end a paused collection and waits for saved responses before enabling a new start',async()=>{
+  const p=await popup();
+  const job={areaName:'가상구',site:'naver',naverScope:{kind:'naver-region',filter:selectedFilter},status:'running'};
+  p.change({status:'paused',jobs:[job],index:0});
+  assert.equal(p.el('stop').hidden,false);
+  p.el('stop').listeners.click(); await settle();
+  assert.equal(p.messages.at(-1).command,'stop');
+  assert.equal(p.el('stop').hidden,true);
+  assert.equal(p.el('resume').hidden,true);
+  assert.equal(p.el('start').disabled,true);
+  p.change({status:'done',stopped:true,pendingSave:false,jobs:[{...job,status:'partial'}],index:0});
+  assert.equal(p.el('start').disabled,false);
 });

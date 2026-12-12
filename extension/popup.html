@@ -33,7 +33,12 @@
         <progress id="collect-bar" max="1" value="0" aria-label="지역 수집 진행"></progress>
         <p id="collect-counts"></p><p id="collect-detail"></p>
         <ul id="collect-results" class="collect-results"></ul>
-        <div class="collect-actions"><button id="collect-pause">중단</button><button id="collect-resume">이어하기</button><button id="collect-retry">미확인 지역 다시 수집</button></div>
+        <div class="collect-actions">
+          <button id="collect-pause" class="collect-control" title="잠시 멈추고 나중에 이어서 조회할 수 있습니다."><span class="run-symbol pause-symbol" aria-hidden="true"></span>일시중지</button>
+          <button id="collect-resume" class="collect-control" title="일시중지한 조회를 이어갑니다."><span class="run-symbol play-symbol" aria-hidden="true"></span>이어하기</button>
+          <button id="collect-stop" class="collect-control" title="이번 조회를 종료하고 받은 응답을 저장합니다."><span class="run-symbol stop-symbol" aria-hidden="true"></span>종료</button>
+          <button id="collect-retry">미확인 지역 다시 수집</button>
+        </div>
         <details><summary>최근 로그</summary><ol id="collect-log"></ol></details>
       </div>
       <p class="hint">팝업을 닫아도 계속합니다. 전용 조회 창은 열어 두세요. 받은 주변 매물도 저장하며, 접근 제한이 나오면 멈춥니다.</p>

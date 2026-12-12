@@ -56,13 +56,13 @@ const PHASES: Record<Phase, string> = {
   preparing: '지역 바로가기를 준비하고 있습니다', opening: '전용 탭에서 페이지를 여는 중입니다',
   loading: '페이지와 매물 목록이 뜨기를 기다립니다', exploring: '매물 목록을 확인하고 있습니다',
   waiting: '추가 응답이 도착하기를 기다립니다', saving: '받은 데이터를 서버에 저장하고 있습니다',
-  paused: '순회를 멈췄습니다', done: '순회가 끝났습니다', error: '확인이 필요한 문제가 있습니다',
+  paused: '조회 일시중지', done: '순회가 끝났습니다', error: '확인이 필요한 문제가 있습니다',
 };
 const LOG_LABELS = {
   start: '순회 준비 시작', hints: '지역 바로가기 정보 확인', ready: '조회할 순서 준비 완료',
   open: '전용 탭에서 페이지 열기', connected: '페이지 연결 확인', action: '목록 탐색',
   received: '브라우저 데이터 수신', saved: '서버 저장 확인', waiting: '추가 응답 대기',
-  pause: '순회 중단', resume: '순회 이어하기', retry: '미확인 항목 재시도',
+  pause: '조회 일시중지', resume: '순회 이어하기', retry: '미확인 항목 재시도',
   'job-end': '이 항목의 조회 종료', done: '전체 순회 종료', error: '문제 발생, 항목의 확인할 내용 참고',
   recovered: '저장된 작업 상태 복구',
 };
@@ -79,9 +79,11 @@ interface BrowseState {
   heartbeatAt?: number;
   phase?: Phase;
   detail?: string;
+  stopped?: boolean;
+  pendingSave?: boolean;
   logs?: ActivityEvent[];
 }
-type Command = 'start' | 'pause' | 'resume' | 'retry';
+type Command = 'start' | 'pause' | 'stop' | 'resume' | 'retry';
 
 // 네이버 조회: 이 순회는 네이버(고른 구나 동 전체 목록)만 돈다. 다방과 직방은 '조회하기'가 서버에서 구, 동, 역 반경까지 모으고,
 // KB부동산과 호갱노노는 매물 카드와 지도 정보 창의 단추로 그 자리 지도만 연다(priceSites.ts). 순회 기록에는 다른 사이트도 표시될 수 있다.
@@ -256,6 +258,7 @@ function readState(value: unknown): BrowseState | null | undefined {
   if (!value || typeof value !== 'object') return undefined;
   const x = value as BrowseState;
   if (typeof x.id !== 'string' || !['running', 'paused', 'done'].includes(x.status) || !Array.isArray(x.jobs) || x.jobs.length > 3000 || !isCount(x.index) || !isCount(x.updatedAt)) return undefined;
+  if ([x.stopped, x.pendingSave].some((v) => v !== undefined && typeof v !== 'boolean')) return undefined;
   if (['createdAt', 'phaseAt', 'heartbeatAt'].some((k) => x[k as 'createdAt'] !== undefined && !isCount(x[k as 'createdAt']))) return undefined;
   if (x.phase !== undefined && !Object.hasOwn(PHASES, x.phase) || x.detail !== undefined && (typeof x.detail !== 'string' || x.detail.length > 1000)) return undefined;
   if (x.logs !== undefined && (!Array.isArray(x.logs) || x.logs.length > 100 || !x.logs.every((e) => e && isCount(e.at) && Object.hasOwn(LOG_LABELS, e.code)
@@ -358,8 +361,10 @@ const runDate = computed(() => activeState.value ? new Date(activeState.value.cr
   month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
 }) : '');
 const connectionStale = computed(() => !received.value || !!lastResponse.value && now.value - lastResponse.value > 12000);
-const canStart = computed(() => ready.value && naverSourceReady.value && !connectionStale.value && !pending.value && !running.value && plannedJobs.value.length > 0);
-const stateLabel = computed(() => state.value?.status === 'running' ? '지역을 차례로 확인하고 있습니다' : state.value?.status === 'paused' ? '순회를 멈췄습니다' : state.value?.status === 'done' ? '순회가 끝났습니다' : '대기 중');
+const stopVersionReady = computed(() => extensionAtLeast(8, 36));
+const canStop = computed(() => ready.value && stopVersionReady.value && !connectionStale.value && !pending.value && (state.value?.status === 'running' || state.value?.status === 'paused'));
+const canStart = computed(() => ready.value && naverSourceReady.value && !connectionStale.value && !pending.value && !running.value && !state.value?.pendingSave && plannedJobs.value.length > 0);
+const stateLabel = computed(() => state.value?.status === 'running' ? '지역을 차례로 확인하고 있습니다' : state.value?.status === 'paused' ? '조회 일시중지' : state.value?.status === 'done' ? '순회가 끝났습니다' : '대기 중');
 const workerStale = computed(() => activeState.value?.status === 'running' && !!activeState.value.heartbeatAt && now.value - activeState.value.heartbeatAt > 20000);
 const seconds = (since: number, until = now.value) => Math.max(0, Math.floor((until - since) / 1000));
 const duration = (s: number) => s < 60 ? `${s}초` : `${Math.floor(s / 60)}분 ${s % 60}초`;
@@ -372,6 +377,7 @@ const progressTitle = computed(() => {
   if (connectionStale.value && (error.value || lastResponse.value)) return '현재 진행 상태를 확인할 수 없습니다';
   if (workerStale.value) return '작업 진행 신호가 늦습니다';
   if (error.value && !activeState.value) return '실행 요청 확인이 필요합니다';
+  if (activeState.value?.stopped) return '조회를 종료했습니다';
   if (activeState.value?.phase) return PHASES[activeState.value.phase];
   if (pending.value) return pending.value === 'start' ? '시작 요청을 보냈습니다' : '확장프로그램의 실행 확인을 기다립니다';
   return stateLabel.value;
@@ -534,13 +540,14 @@ function clearPending() {
 }
 function command(command: Command) {
   if (!ready.value || pending.value || command === 'start' && !canStart.value) return;
-  if (command === 'retry' && (!incomplete.value || !retryVersionReady.value)) return;
+  if (command === 'stop' && !canStop.value) return;
+  if (command === 'retry' && (!incomplete.value || !retryVersionReady.value || state.value?.pendingSave)) return;
   pending.value = command;
   pendingAt.value = now.value = Date.now();
   pendingRequestId.value = requestId();
   pendingBaseStateId.value = state.value?.id ?? null;
   if (command === 'start') localEvents.value = [];
-  localEvent(`${{ start: '시작', pause: '중단', resume: '이어하기', retry: '재시도' }[command]} 요청을 보냈습니다. 확장프로그램의 실행 확인을 기다립니다.`);
+  localEvent(`${{ start: '시작', pause: '일시중지', stop: '종료', resume: '이어하기', retry: '재시도' }[command]} 요청을 보냈습니다. 확장프로그램의 실행 확인을 기다립니다.`);
   error.value = null;
   errorKind = null;
   try {
@@ -660,6 +667,7 @@ onBeforeUnmount(() => {
             @click="command('start')"
           >{{ pending === 'start' ? '시작 확인 중…' : running ? '조회 진행 중' : '선택한 범위 조회 시작' }}</button>
           <span v-if="!received && !error" class="help" role="status">확장 연결 확인 중…</span>
+          <span v-else-if="state?.pendingSave" class="help" role="status">이전 조회의 수신 응답 저장 중</span>
           <span v-else-if="naverJobs.length && !naverSourceReady" class="help">네이버 필터를 먼저 읽어 주세요</span>
         </div>
       </div>
@@ -697,8 +705,16 @@ onBeforeUnmount(() => {
               <span>서버 수신 <b>{{ totals?.responses ?? 0 }}건</b></span>
             </div>
             <div class="run-actions">
-              <button v-if="running" class="btn btn-sm" :disabled="!!pending" @click="command('pause')">{{ pending === 'pause' ? '중단하는 중…' : '조회 중단' }}</button>
-              <button v-if="activeState?.status === 'paused'" class="btn btn-sm" :disabled="!!pending || !received" @click="command('resume')">{{ pending === 'resume' ? '이어가는 중…' : '중단한 조회 이어하기' }}</button>
+              <button v-if="running" class="btn btn-sm" :disabled="!!pending" title="잠시 멈추고 나중에 이어서 조회할 수 있습니다." @click="command('pause')">
+                <span class="run-symbol pause-symbol" aria-hidden="true"></span>{{ pending === 'pause' ? '멈추는 중…' : '일시중지' }}
+              </button>
+              <button v-if="activeState?.status === 'paused'" class="btn btn-sm" :disabled="!!pending || !received" title="일시중지한 조회를 이어갑니다." @click="command('resume')">
+                <span class="run-symbol play-symbol" aria-hidden="true"></span>{{ pending === 'resume' ? '이어가는 중…' : '이어하기' }}
+              </button>
+              <button v-if="running || activeState?.status === 'paused'" class="btn btn-sm stop-button" :disabled="!canStop" :title="stopVersionReady ? '이번 조회를 종료하고 받은 응답을 저장합니다.' : '확장 0.8.36 이상으로 업데이트해 주세요.'" @click="command('stop')">
+                <span class="run-symbol stop-symbol" aria-hidden="true"></span>{{ pending === 'stop' ? '종료하는 중…' : '종료' }}
+              </button>
+              <p v-if="!stopVersionReady && (running || activeState?.status === 'paused')" class="help">종료 버튼은 확장 업데이트 후 사용할 수 있습니다.</p>
               <p class="help">{{ lastReplyText }}</p>
             </div>
             <p v-if="connectionStale || workerStale" class="stale-help">응답이 늦어 마지막으로 받은 상태를 보여 줍니다.</p>
@@ -735,7 +751,7 @@ onBeforeUnmount(() => {
               </article>
             </div>
             <div v-if="incomplete && !running" class="retry-area">
-              <button class="btn btn-sm" :disabled="!!pending || connectionStale || !retryVersionReady" @click="command('retry')">{{ pending === 'retry' ? '재조회 준비 중…' : `미완료 작업 ${incomplete}개 처음부터 다시 조회` }}</button>
+              <button class="btn btn-sm" :disabled="!!pending || connectionStale || !retryVersionReady || !!state?.pendingSave" @click="command('retry')">{{ pending === 'retry' ? '재조회 준비 중…' : `미완료 작업 ${incomplete}개 처음부터 다시 조회` }}</button>
               <HelpTip :text="retryVersionReady ? `다시 조회할 대상: ${retryJobs.map((j) => `${j.areaName}(${j.siteName}${j.scope ? `, ${j.scope.dong}` : ''})`).join(', ')}. 목록을 처음부터 다시 보고, 이미 저장된 매물은 최신 정보로 갱신합니다.` : '당근 작업을 빼고 다시 조회하려면 확장을 업데이트해 주세요.'" />
             </div>
           </div>
@@ -819,6 +835,12 @@ fieldset:disabled label { cursor: default; }
 .counters b { margin-left: 8px; font-size: 16px; font-variant-numeric: tabular-nums; }
 progress { width: 100%; height: 10px; accent-color: var(--accent); }
 .run-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.run-symbol { display: inline-block; width: 10px; height: 10px; flex: none; }
+.pause-symbol { background: linear-gradient(to right, currentColor 0 35%, transparent 35% 65%, currentColor 65%); }
+.play-symbol { background: currentColor; clip-path: polygon(0 0, 100% 50%, 0 100%); }
+.stop-symbol { background: currentColor; border-radius: 1px; }
+.run-actions .btn.stop-button { color: var(--new); border-color: var(--new); background: var(--new-soft); }
+.run-actions .btn.stop-button:hover:not(:disabled) { color: var(--new); border-color: var(--new); background: color-mix(in srgb, var(--new-soft) 85%, var(--new)); }
 .retry-area { display: grid; justify-items: start; gap: 10px; }
 .retry-targets { margin: 0; padding-left: 20px; font-size: 13px; line-height: 1.7; }
 .retry-targets .help { display: block; }
