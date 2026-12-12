@@ -7,6 +7,7 @@ import * as format from '../shared/format.ts';
 import * as geo from '../shared/geo.ts';
 import * as types from '../server/collectors/types.ts';
 import * as peterpanzCoverage from '../server/peterpanz-coverage.ts';
+import * as ziptossPage from '../server/ziptoss-page.ts';
 
 function loadCollector(id, overrides = {}) {
   const code = ts.transpileModule(fs.readFileSync(new URL(`../server/collectors/${id}.ts`, import.meta.url), 'utf8'), {
@@ -14,7 +15,8 @@ function loadCollector(id, overrides = {}) {
   }).outputText;
   const dependencies = {
     '../config.js': { PAGE_DELAY_MS: 0 }, '../geo.js': geo,
-    './types.js': types, '../../shared/format.js': format, '../peterpanz-coverage.js': peterpanzCoverage, ...overrides,
+    './types.js': types, '../../shared/format.js': format, '../peterpanz-coverage.js': peterpanzCoverage,
+    '../ziptoss-page.js': ziptossPage, ...overrides,
   };
   const context = { exports: {}, URL, require: id => dependencies[id] };
   vm.runInNewContext(code, context);

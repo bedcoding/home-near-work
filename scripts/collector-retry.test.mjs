@@ -4,6 +4,7 @@ import vm from 'node:vm';
 import test from 'node:test';
 import ts from 'typescript';
 import * as peterpanzCoverage from '../server/peterpanz-coverage.ts';
+import * as ziptossPage from '../server/ziptoss-page.ts';
 
 // Collector dependencies are replaced in memory. These tests cannot open the real database or make network requests.
 class BlockedError extends Error {}
@@ -12,6 +13,7 @@ const toNumber = (v) => v == null || v === '' ? null : Number.isFinite(Number(v)
 const common = {
   '../config.js': { PAGE_DELAY_MS: 0, LOCAL: {} },
   '../peterpanz-coverage.js': peterpanzCoverage,
+  '../ziptoss-page.js': ziptossPage,
   './types.js': { BlockedError, toNumber },
   '../../shared/format.js': { priceText: () => '', floorText: () => '', money: String, yesNo: String },
 };
@@ -101,7 +103,41 @@ test('ziptoss distinguishes completed station pages from administrative coverage
   assert.match(coverage[1].reason, /구나 동 전체 범위/);
 });
 
-async function collectZiptossMap({ block = false, cancel = false, district = null, shortWithoutEnd = false, duplicate = false } = {}) {
+test('ziptoss treats a station page at the page limit as partial without retrying', async () => {
+  const { ziptoss } = load('ziptoss.ts', {
+    '../geo.js': { distanceM: () => 0 },
+    '../station-catalog.js': { knownStations: () => [{ name: 'SyntheticA', lat: 1, lng: 1 }, { name: 'SyntheticB', lat: 1, lng: 1 }] },
+  });
+  const full = Array.from({ length: ziptossPage.ZIPTOSS_STATION_PAGE_LIMIT }, (_, index) => ({ id: 1000 + index }));
+  let evaluation = 0;
+  const ctx = context({
+    goto: async () => ({ status: () => 200 }),
+    page: {
+      // Each station reads its list and then marks the cards. Only the first page is full.
+      evaluate: async () => { evaluation++; return evaluation === 1 ? full : evaluation === 3 ? [{ id: 2000 }] : 0; },
+      waitForLoadState: noop, waitForFunction: noop,
+    },
+  });
+  ctx.areas[0].id = 1;
+  const issues = [];
+  ctx.partial = (reason, retryable) => issues.push({ reason, retryable });
+  const coverage = [];
+  ctx.coverage = (row) => coverage.push(row);
+  assert.equal((await ziptoss.collect(ctx)).length, ziptossPage.ZIPTOSS_STATION_PAGE_LIMIT + 1);
+  assert.deepEqual(issues, [{ reason: '집토스 역 페이지 1곳은 매물을 12건까지만 보여 줘서 일부만 읽음', retryable: false }]);
+  assert.equal(coverage.length, 1);
+  assert.equal(coverage[0].received, ziptossPage.ZIPTOSS_STATION_PAGE_LIMIT + 1);
+  assert.equal(coverage[0].complete, false);
+  assert.match(coverage[0].reason, /12건까지만 보여 줘서 1곳은 일부만 읽음/);
+});
+
+// A map view is opened up to this many times before the collector gives up on it.
+const ZIPTOSS_MAP_OPENS = 4;
+
+async function collectZiptossMap({
+  block = false, cancel = false, district = null, shortWithoutEnd = false, duplicate = false, failOpens = [], defaultOpens = [], lazyChunk = true,
+  staleListBeforeOpens = [], firstListAfterPolls = 0,
+} = {}) {
   const { ziptoss } = load('ziptoss.ts', {
     '../geo.js': { distanceM: (lat, lng, otherLat, otherLng) => Math.hypot(lat - otherLat, lng - otherLng) * 100000 },
     '../peterpanz-coverage.js': { ...peterpanzCoverage, peterpanzTargetBounds: () => district },
@@ -111,6 +147,13 @@ async function collectZiptossMap({ block = false, cancel = false, district = nul
   const events = new Map();
   const opened = [];
   const receipts = [];
+  const routes = [];
+  const waits = [];
+  const held = [];
+  const records = [];
+  const waitsAtMapOpen = [];
+  // What the opened page does later, after the given number of polls for its first list.
+  let later = null;
   let listingPage = 0;
   let mapVisits = 0;
   let focus = { lat: 1, lng: 1 };
@@ -118,25 +161,58 @@ async function collectZiptossMap({ block = false, cancel = false, district = nul
   let stopped = false;
   const row = id => ({ id, building: { point: { coordinates: [1, 1] } }, prices: [] });
   async function emit(number, { status = 200, west = focus.lng - 0.01, center = focus.lng, pathname = '/api/zp/search', sort = 'recent', count = 50, malformed = false, repeatFirst = false } = {}) {
-    const uri = `https://ziptoss.com${pathname}?zoom=3&page=${number}&minLat=${focus.lat - 0.01}&maxLat=${focus.lat + 0.01}&minLng=${west}&maxLng=${focus.lng + 0.01}&lat=${focus.lat}&lng=${center}${sort ? `&sort=${sort}` : ''}`;
+    const uri = `https://ziptoss.com${pathname}?zoom=3${number == null ? '' : `&page=${number}`}&minLat=${focus.lat - 0.01}&maxLat=${focus.lat + 0.01}&minLng=${west}&maxLng=${focus.lng + 0.01}&lat=${focus.lat}&lng=${center}${sort ? `&sort=${sort}` : ''}`;
     const req = { resourceType: () => 'xhr', method: () => 'GET', url: () => uri, frame: () => frame };
     events.get('request')(req);
     const listings = Array.from({ length: count }, (_, index) => row((mapVisits - 1) * 1000 + (repeatFirst ? 0 : (number - 1) * 50) + index + 1));
     await events.get('response')({ request: () => req, url: () => uri, status: () => status, json: async () => malformed ? {} : listings });
   }
+  // The site opened its default view instead: a wide map centered far from the address in the page URL.
+  async function emitDefaultView() {
+    const lat = focus.lat - 0.1, lng = focus.lng - 0.1;
+    const uri = `https://ziptoss.com/api/zp/search?zoom=7&page=1&minLat=${lat - 0.12}&maxLat=${lat + 0.12}&minLng=${lng - 0.125}&maxLng=${lng + 0.125}&lat=${lat}&lng=${lng}&sort=DEFAULT`;
+    const req = { resourceType: () => 'xhr', method: () => 'GET', url: () => uri, frame: () => frame };
+    events.get('request')(req);
+    await events.get('response')({ request: () => req, url: () => uri, status: () => 200, json: async () => [row(999999)] });
+  }
   const ctx = context({
+    record: (...args) => records.push(args),
     goto: async (_source, url) => {
       const u = new URL(url);
       opened.push(u.pathname);
       if (opened.at(-1) === '/') {
         mapVisits++;
+        // The page being left sends one more sorted list for its own area before the new page takes over.
+        if (staleListBeforeOpens.includes(mapVisits)) await emit(1, { count: 10 });
         focus = { lat: Number(u.searchParams.get('lat')), lng: Number(u.searchParams.get('lng')) };
         listingPage = 1;
-        await emit(1, { pathname: '/other' });
-        await emit(1, { center: focus.lng + 0.01 });
-        await emit(1, { sort: '', count: 0 });
-        await emit(1, { malformed: true });
-        await emit(1, { count: district ? 10 : 50 });
+        waitsAtMapOpen.push(waits.length);
+        if (lazyChunk) {
+          // The page asks for its lazily loaded map chunk. Record what the collector waited for before letting it through.
+          const chunk = 'https://ziptoss.com/_next/static/chunks/4057.d1b11bdadeaad910.js';
+          for (const { pattern, handler } of [...routes]) {
+            if (pattern.test(chunk)) await handler({ continue: async () => { held.push(waits.at(-1)); } });
+          }
+        }
+        if (defaultOpens.includes(mapVisits)) {
+          // The wrong list shows up once the page has opened, as on the real site.
+          later = { polls: 1, run: emitDefaultView };
+          return { status: () => 200 };
+        }
+        if (failOpens.includes(mapVisits)) {
+          // Only the sorted marker request (no page number) arrives; the sorted list never does.
+          await emit(null, { count: 0 });
+          return { status: () => 200 };
+        }
+        const emitFirstList = async () => {
+          await emit(1, { pathname: '/other' });
+          await emit(1, { center: focus.lng + 0.01 });
+          await emit(1, { sort: '', count: 0 });
+          await emit(1, { malformed: true });
+          await emit(1, { count: district ? 10 : 50 });
+        };
+        if (firstListAfterPolls) later = { polls: firstListAfterPolls, run: emitFirstList };
+        else await emitFirstList();
       }
       return { status: () => 200 };
     },
@@ -160,15 +236,31 @@ async function collectZiptossMap({ block = false, cancel = false, district = nul
       viewportSize: () => ({ width: 1280, height: 860 }),
       locator: () => ({ boundingBox: async () => ({ x: 0, y: 200, width: 449, height: 640 }) }),
       evaluate: async () => ++evaluations === 1 ? [row(1)] : 0,
-      waitForLoadState: noop, waitForFunction: noop, waitForTimeout: noop,
+      waitForLoadState: noop, waitForFunction: noop,
+      waitForTimeout: async (ms) => {
+        waits.push(ms);
+        if (ms !== 250 || !later || --later.polls > 0) return;
+        const { run } = later;
+        later = null;
+        await run();
+      },
+      route: async (pattern, handler) => { routes.push({ pattern, handler }); },
+      unroute: async (pattern, handler) => {
+        const index = routes.findIndex(route => route.pattern === pattern && route.handler === handler);
+        if (index >= 0) routes.splice(index, 1);
+      },
     },
   });
   Object.assign(ctx.areas[0], { id: 1, region: { kind: 'gu', code: '99001' } });
   if (block || cancel) ctx.areas.push({ ...ctx.areas[0], id: 2, name: 'SyntheticAreaB' });
   ctx.stopped = () => stopped;
   ctx.coverage = (receipt, ids) => receipts.push({ receipt, ids });
+  const logs = [];
+  ctx.log = (message) => logs.push(message);
   const items = await ziptoss.collect(ctx);
-  return { items, opened, receipts, partials: ctx.partials, listeners: events.size, listingPage };
+  // Polls for the first list between one map open and the next.
+  const firstListPolls = waitsAtMapOpen.map((start, index) => waits.slice(start, waitsAtMapOpen[index + 1]).filter(ms => ms === 250).length);
+  return { items, opened, receipts, partials: ctx.partials, listeners: events.size, listingPage, logs, routes: routes.length, held, records, firstListPolls };
 }
 
 test('ziptoss uses the sorted list, saves bounded pages, and keeps the district unconfirmed', async () => {
@@ -218,6 +310,89 @@ test('ziptoss only confirms the district after verified terminal pages cover eve
   const repeated = overlapping.receipts.find(x => x.receipt.category === 'map-window').receipt;
   assert.equal(repeated.complete, false, 'a terminal response cannot certify repeated rows within the same list');
   assert.match(repeated.reason, /목록 안에서 매물 1건이 반복됨/);
+});
+
+test('ziptoss opens a map view again when its first sorted list does not arrive', async () => {
+  const result = await collectZiptossMap({ failOpens: [1] });
+  assert.equal(result.opened.filter(path => path === '/').length, 2);
+  const map = result.receipts.find(x => x.receipt.category === 'map-window').receipt;
+  assert.equal(map.pages, 12);
+  assert.ok(result.logs.some(line => line.includes('첫 목록을 확인하지 못해 다시 엽니다(2번째 열기, 초기 지도 요청 뒤 정렬 목록 요청을 확인하지 못함)')));
+  assert.equal(result.listeners, 0);
+});
+
+test('ziptoss holds the lazily loaded map chunk while a map view opens', async () => {
+  const result = await collectZiptossMap();
+  // The chunk is let through only after the hold, and the hold is removed once the view is done.
+  assert.deepEqual(result.held, [1500]);
+  assert.equal(result.routes, 0);
+  assert.equal(result.items.length, 600);
+
+  const stopped = await collectZiptossMap({ defaultOpens: [1, 2, 3, 4] });
+  assert.equal(stopped.routes, 0, 'the hold is also removed when the view never lists');
+});
+
+test('ziptoss reopens a map view right away when the site opens it somewhere else', async () => {
+  const result = await collectZiptossMap({ defaultOpens: [1] });
+  assert.equal(result.opened.filter(path => path === '/').length, 2);
+  assert.ok(result.logs.some(line => line.includes(
+    '첫 목록을 확인하지 못해 다시 엽니다(2번째 열기, 지도가 조회하려던 범위와 다르게 열림(중심이 14.1km 떨어짐, 지도 동서 25.0km, 남북 24.0km))')), result.logs.join('\n'));
+  // It watches only briefly after the mismatched list instead of sitting out the whole wait for a first list.
+  assert.ok(result.firstListPolls[0] <= 7, `polled ${result.firstListPolls[0]} times`);
+  assert.equal(result.records.filter(([, , , , note]) => /^지도가 조회하려던 범위와 다르게 열림: 중심이 14\.1km 떨어짐/.test(note)).length, 1);
+  assert.equal(result.receipts.find(x => x.receipt.category === 'map-window').receipt.pages, 12);
+  assert.equal(result.listeners, 0);
+});
+
+test('ziptoss does not mistake a late list from the page it is leaving for a wrongly opened view', async () => {
+  const views = result => result.opened.filter(path => path === '/').length;
+  const district = { west: 0.984, south: 0.993, east: 1.016, north: 1.007 };
+  // The first list arrives after the hold, later than the short watch that follows a mismatched list.
+  const normal = await collectZiptossMap({ district, firstListAfterPolls: 8 });
+  const stale = await collectZiptossMap({ district, firstListAfterPolls: 8, staleListBeforeOpens: [2, 3] });
+  assert.ok(views(normal) > 2);
+  assert.equal(views(stale), views(normal));
+  assert.ok(!stale.logs.some(line => line.includes('다시 엽니다')), stale.logs.join('\n'));
+  // The only mismatched lists on record are the ones each opened page sent itself (1km off), never the late ones from the page before.
+  const notes = stale.records.map(([, , , , note]) => note).filter(note => /다르게 열림/.test(note));
+  assert.equal(notes.length, views(stale), notes.join('\n'));
+  assert.ok(notes.every(note => note.includes('중심이 1.0km 떨어짐')), notes.join('\n'));
+  assert.equal(stale.receipts.find(x => x.receipt.category === 'map-window').receipt.complete, true);
+});
+
+test('ziptoss gives up on a map view after four opens and says when it could not hold the map chunk', async () => {
+  const opens = Array.from({ length: ZIPTOSS_MAP_OPENS + 1 }, (_, index) => index + 1);
+  const held = await collectZiptossMap({ defaultOpens: opens });
+  assert.equal(held.opened.filter(path => path === '/').length, ZIPTOSS_MAP_OPENS);
+  const reason = held.receipts.find(x => x.receipt.category === 'map-window').receipt.reason;
+  assert.match(reason, /지도 1곳째에서 지도가 조회하려던 범위와 다르게 열림\(중심이 14\.1km 떨어짐, 지도 동서 25\.0km, 남북 24\.0km\)/);
+  assert.doesNotMatch(reason, /늦추지 못함/);
+  assert.equal(held.items.length, 1, 'listings from the wrong map area are not kept');
+
+  const unheld = await collectZiptossMap({ defaultOpens: opens, lazyChunk: false });
+  assert.match(unheld.receipts.find(x => x.receipt.category === 'map-window').receipt.reason, /지도 부품 조각을 찾지 못해 늦추지 못함/);
+});
+
+test('ziptoss keeps covering the district after a map view that never lists', async () => {
+  const views = result => result.opened.filter(path => path === '/').length;
+  const district = { west: 0.984, south: 0.993, east: 1.016, north: 1.007 };
+  const normal = await collectZiptossMap({ district });
+  // The second view fails on every open, then the remaining gap is still visited.
+  const opens = (first, count) => Array.from({ length: count }, (_, index) => first + index);
+  const skipped = await collectZiptossMap({ district, failOpens: opens(2, ZIPTOSS_MAP_OPENS) });
+  assert.equal(views(skipped), views(normal) + ZIPTOSS_MAP_OPENS - 1);
+  const map = skipped.receipts.find(x => x.receipt.category === 'map-window').receipt;
+  assert.equal(map.complete, false);
+  assert.match(map.reason, /지도 2곳째에서 초기 지도 요청 뒤 정렬 목록 요청을 확인하지 못함/);
+  assert.ok(skipped.items.length > normal.items.length / 2);
+
+  // Two failed views in a row stop the district instead of trying every remaining gap.
+  const wide = { west: 0.95, south: 0.993, east: 1.05, north: 1.007 };
+  const stopped = await collectZiptossMap({ district: wide, failOpens: opens(2, ZIPTOSS_MAP_OPENS * 2) });
+  assert.equal(views(stopped), 1 + ZIPTOSS_MAP_OPENS * 2);
+  const stoppedMap = stopped.receipts.find(x => x.receipt.category === 'map-window').receipt;
+  assert.match(stoppedMap.reason, /지도 3곳째에서/);
+  assert.doesNotMatch(stoppedMap.reason, /지도 4곳째에서/);
 });
 
 async function collectMangrove(secondRooms) {

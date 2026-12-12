@@ -1,4 +1,4 @@
-import type { Request, Response } from 'playwright';
+import type { Request, Response, Route } from 'playwright';
 import { PAGE_DELAY_MS } from '../config.js';
 import { distanceM } from '../geo.js';
 import {
@@ -8,11 +8,13 @@ import {
 } from '../peterpanz-coverage.js';
 import { knownStations } from '../station-catalog.js';
 import { toNumber, type CollectContext, type Collector, type CollectedItem } from './types.js';
+import { markRoomCards, stationReadLine, ZIPTOSS_LAZY_CHUNK, ZIPTOSS_STATION_PAGE_LIMIT } from '../ziptoss-page.js';
 import { floorText, money, priceText, yesNo } from '../../shared/format.js';
 import type { Area, DealType, ExplainRow, NormalizedListing, PriceOption, Station } from '../../shared/types.js';
 
-// 집토스 역 페이지(/map/역이름)는 서버에서 매물 목록을 담아 보내 준다.
-// 페이지를 연 뒤 그 목록을 읽고, 화면의 카드와 아래쪽 표에 배지(신규, 기존, 버림, 관심)를 달면서 페이지를 끝까지 내려 보여 준다.
+// 집토스 역 페이지(/map/역이름)는 서버에서 매물 목록을 담아 보내 준다(2026년 12월 초부터는 12건까지만).
+// 페이지를 연 뒤 그 목록을 읽고, 화면의 매물 카드에 배지(신규, 기존, 버림, 관심)를 달아 보여 준다.
+// 역 페이지에 다 안 담기는 매물은 구 지도 목록(collectDistrictMap)으로만 받을 수 있다.
 
 /** 화면의 매물 링크에 쓰이는 키. */
 export const ziptossKey = (id: number | string) => (BigInt(id) * 16668430n - 9999n).toString(16);
@@ -106,6 +108,20 @@ const MAP_PAGE_SIZE = 50;
 const MAP_PAGE_LIMIT = 12;
 const DISTRICT_VIEW_LIMIT = 12;
 const MAP_SIDE_LIMIT_M = 5000;
+/** 지도 화면 하나에서 첫 정렬 목록을 기다리는 시간과, 못 받았을 때 같은 화면을 여는 횟수 */
+const MAP_FIRST_PAGE_WAIT_MS = 12000;
+const MAP_OPEN_ATTEMPTS = 4;
+/** 조회하려던 범위와 다른 목록 요청만 보였을 때, 맞는 요청이 뒤따르는지 더 지켜보는 시간 */
+const MAP_MISMATCH_GRACE_MS = 1500;
+/**
+ * 지도 부품 조각 요청을 붙잡아 두는 시간.
+ * 집토스 첫 화면은 주소의 위치를 화면이 뜬 뒤에야 지도에 넘긴다. 지도 부품(늦게 불러오는 스크립트 조각)이 그보다 먼저 준비되면
+ * 기본 위치(서울 서남쪽, 동서 약 25km)로 지도를 만들고 그 위치를 주소에 덮어쓴다(2026년 12월에 사이트 스크립트와 재생 시험으로 확인).
+ * 조각이 브라우저 캐시에서 바로 나올 때 자주 그렇게 되므로, 조각 요청을 잠깐 붙잡았다 보내 주소의 위치가 먼저 자리 잡게 한다.
+ */
+const MAP_LAZY_CHUNK_HOLD_MS = 1500;
+/** 첫 목록을 끝내 못 받은 지도 화면이 이만큼 이어지면 그 구의 나머지 화면은 보지 않는다. */
+const DISTRICT_FAILED_VIEWS_IN_ROW = 2;
 
 /** 공개 지도에서 브라우저가 시작한 목록 요청만 읽는다. */
 async function collectMapWindow(ctx: CollectContext, area: Area): Promise<{
@@ -140,8 +156,28 @@ async function collectMapWindow(ctx: CollectContext, area: Area): Promise<{
   let sawListRequest = false;
   let sawSortedRequest = false;
   let sawMatchingRequest = false;
+  /** 범위가 맞지 않은 마지막 정렬 목록 요청(실패 이유에 덧붙여 다음에 원인을 좁힐 수 있게) */
+  let mismatch: string | null = null;
+  /** 이번에 연 화면에서 붙잡았다 보낸 지도 부품 조각 수. 0이면 사이트 구조가 바뀌어 늦추지 못한 것이다. */
+  let heldChunks = 0;
+  /** 이번 화면이 열린 뒤인지. 열리기 전에 온 요청은 앞 화면이 늦게 보낸 것일 수 있다. */
+  let opened = false;
   let active = true;
   const stopped = () => blocked !== null || ctx.stopped?.();
+  const far = (m: number) => (m >= 1000 ? `${(m / 1000).toFixed(1)}km` : `${Math.round(m)}m`);
+  /** 조회하려던 범위와 다른 목록 요청을 적어 둔다(화면을 열 때마다 처음 것만 요청 기록에 남김). */
+  const noteMismatch = (request: Request, detail: string) => {
+    // 앞 화면이 늦게 보낸 요청을 새 화면이 엉뚱하게 열린 것으로 보지 않는다.
+    if (!opened) return;
+    if (!mismatch) session.record('ziptoss', 'data', request.url(), null, `지도가 조회하려던 범위와 다르게 열림: ${detail}`);
+    mismatch = detail;
+  };
+  // 요청을 붙잡는 동안 이 탭은 브라우저 캐시를 쓰지 않아(Playwright 동작), 조각이 캐시에서 바로 나오는 일도 없다.
+  const holdLazyChunk = async (route: Route) => {
+    heldChunks++;
+    await page.waitForTimeout(MAP_LAZY_CHUNK_HOLD_MS).catch(() => {});
+    await route.continue().catch(() => {});
+  };
 
   const onRequest = (request: Request) => {
     if (stopped() || !['xhr', 'fetch'].includes(request.resourceType()) || request.method() !== 'GET') return;
@@ -151,17 +187,25 @@ async function collectMapWindow(ctx: CollectContext, area: Area): Promise<{
     sawListRequest = true;
     const q = url.searchParams;
     // The page also sends an unsorted startup request. Only the sorted list owns subsequent pages.
-    if (!q.get('sort')) return;
+    // 지도 표시용 묶음 요청은 정렬값이 붙어도 쪽 번호가 없으므로 목록 요청으로 치지 않는다.
+    if (!q.get('sort') || !q.has('page')) return;
     sawSortedRequest = true;
     const number = Number(q.get('page'));
     if (!Number.isInteger(number) || number < 1 || number > MAP_PAGE_LIMIT || !(Number(q.get('zoom')) > 0)) return;
     const [south, north, west, east, lat, lng] = ['minLat', 'maxLat', 'minLng', 'maxLng', 'lat', 'lng'].map(key => toNumber(q.get(key)));
-    if (south == null || north == null || west == null || east == null || lat == null || lng == null) return;
-    if (south > area.lat || north < area.lat || west > area.lng || east < area.lng || distanceM(area.lat, area.lng, lat, lng) > 200) return;
+    if (south == null || north == null || west == null || east == null || lat == null || lng == null) {
+      noteMismatch(request, '요청에 중심이나 경계 값이 없음');
+      return;
+    }
     // 요청의 검색 축척은 화면 주소의 줌 값과 다르다. 지도 경계의 실제 길이로 확인한다.
     const widthM = distanceM(lat, west, lat, east);
     const heightM = distanceM(south, lng, north, lng);
-    if (widthM <= 0 || widthM > MAP_SIDE_LIMIT_M || heightM <= 0 || heightM > MAP_SIDE_LIMIT_M) return;
+    const offsetM = distanceM(area.lat, area.lng, lat, lng);
+    if (south > area.lat || north < area.lat || west > area.lng || east < area.lng || offsetM > 200 ||
+      widthM <= 0 || widthM > MAP_SIDE_LIMIT_M || heightM <= 0 || heightM > MAP_SIDE_LIMIT_M) {
+      noteMismatch(request, `중심이 ${far(offsetM)} 떨어짐, 지도 동서 ${(widthM / 1000).toFixed(1)}km, 남북 ${(heightM / 1000).toFixed(1)}km`);
+      return;
+    }
     sawMatchingRequest = true;
     q.delete('page');
     q.sort();
@@ -220,19 +264,46 @@ async function collectMapWindow(ctx: CollectContext, area: Area): Promise<{
     }
   };
 
+  /** 첫 정렬 목록을 기다린다. 다른 범위의 목록 요청만 보이면 지도가 엉뚱한 곳으로 열린 것이라, 조금만 더 보고 그만둔다. */
+  const waitForFirstPage = async () => {
+    let sinceMismatch = 0;
+    for (let elapsed = 0; elapsed < MAP_FIRST_PAGE_WAIT_MS && !stopped() && !failure && pages === 0; elapsed += 250) {
+      if (mismatch && !sawMatchingRequest && (sinceMismatch += 250) > MAP_MISMATCH_GRACE_MS) break;
+      await page.waitForTimeout(250);
+    }
+  };
+
+  const firstPageProblem = () => firstResponseProblem ?? (sawMatchingRequest ? '첫 정렬 목록 요청의 응답을 받지 못함'
+    : mismatch ? `지도가 조회하려던 범위와 다르게 열림(${mismatch})${heldChunks ? '' : ', 지도 부품 조각을 찾지 못해 늦추지 못함'}`
+    : sawSortedRequest ? '정렬 목록 요청의 중심 또는 경계가 조회 범위와 맞지 않음'
+    : sawListRequest ? '초기 지도 요청 뒤 정렬 목록 요청을 확인하지 못함' : '첫 지도 목록 요청을 확인하지 못함');
+
   page.on('request', onRequest);
   page.on('response', onResponse);
   try {
-    ctx.progress(`집토스, ${area.name} 중심 지도 목록 추가 확인`);
-    const status = (await session.goto('ziptoss', uiUrl.href))?.status() ?? 0;
-    if (status === 403 || status === 429) blocked = status;
-    else if (status >= 400) failure = `지도 열기 HTTP ${status}`;
-    await waitForPage(0, 7000);
-    if (!pages && !failure && !stopped()) {
-      failure = firstResponseProblem ?? (sawMatchingRequest ? '첫 정렬 목록 요청의 응답을 받지 못함'
-        : sawSortedRequest ? '정렬 목록 요청의 중심 또는 경계가 조회 범위와 맞지 않음'
-        : sawListRequest ? '초기 지도 요청 뒤 정렬 목록 요청을 확인하지 못함' : '첫 지도 목록 요청을 확인하지 못함');
+    await page.route(ZIPTOSS_LAZY_CHUNK, holdLazyChunk);
+    // 그래도 첫 정렬 목록이 안 오거나 지도가 다른 범위로 열리면, 쉬었다가 같은 화면을 다시 연다.
+    for (let attempt = 1; attempt <= MAP_OPEN_ATTEMPTS && !pages && !failure && !stopped(); attempt++) {
+      if (attempt > 1) {
+        ctx.log(`집토스 ${area.name} 중심 지도: 첫 목록을 확인하지 못해 다시 엽니다(${attempt}번째 열기, ${firstPageProblem()})`);
+        await session.rest();
+        if (stopped()) break;
+        // 쉬는 동안 앞서 연 화면이 더 보낸 요청이 섞이지 않게, 다시 열기 바로 전에 비운다.
+        firstResponseProblem = mismatch = null;
+        sawListRequest = sawSortedRequest = sawMatchingRequest = false;
+        heldChunks = 0;
+        opened = false;
+      }
+      ctx.progress(`집토스, ${area.name} 중심 지도 목록 추가 확인${attempt > 1 ? `, 다시 여는 중(${attempt}번째)` : ''}`);
+      const status = (await session.goto('ziptoss', uiUrl.href))?.status() ?? 0;
+      opened = true;
+      if (status === 403 || status === 429) blocked = status;
+      else if (status >= 400) failure = `지도 열기 HTTP ${status}`;
+      await waitForFirstPage();
     }
+    // 첫 목록을 받은 뒤에는 조각을 붙잡을 일이 없으니, 다음 쪽을 읽는 동안은 브라우저 캐시를 다시 쓰게 한다.
+    await page.unroute(ZIPTOSS_LAZY_CHUNK, holdLazyChunk).catch(() => {});
+    if (!pages && !failure && !stopped()) failure = firstPageProblem();
 
     while (pages < MAP_PAGE_LIMIT && !ended && !repeated && !failure && !stopped()) {
       const before = pages;
@@ -264,6 +335,7 @@ async function collectMapWindow(ctx: CollectContext, area: Area): Promise<{
     active = false;
     page.off('request', onRequest);
     page.off('response', onResponse);
+    await page.unroute(ZIPTOSS_LAZY_CHUNK, holdLazyChunk).catch(() => {});
   }
 
   const outcome = blocked !== null ? `접근 제한(HTTP ${blocked})으로 중단`
@@ -287,6 +359,9 @@ async function collectDistrictMap(ctx: CollectContext, area: Area) {
   let focus = target ? { ...area, ...boundsCenter(target) } : area;
   let pages = 0;
   let blocked = false;
+  /** 마지막으로 확인한 지도 화면의 절반 크기(위도, 경도). 첫 목록을 못 받은 화면의 자리를 어림할 때 쓴다. */
+  let half: { lat: number; lng: number } | null = null;
+  let failedInRow = 0;
   for (let visit = 0; visit < DISTRICT_VIEW_LIMIT && !ctx.stopped?.(); visit++) {
     try { await ctx.session.rest(); } catch { break; }
     if (ctx.stopped?.()) break;
@@ -295,8 +370,15 @@ async function collectDistrictMap(ctx: CollectContext, area: Area) {
     for (const item of window.items) items.set(item.listing.sourceId, item);
     if (!window.complete) issues.push(`지도 ${visit + 1}곳째에서 ${window.reason}`);
     blocked = window.blocked;
-    if (blocked || ctx.stopped?.() || !target || !window.observed) break;
-    const observed = window.observed;
+    if (blocked || ctx.stopped?.() || !target) break;
+    if (window.observed) {
+      failedInRow = 0;
+      half = { lat: (window.observed.north - window.observed.south) / 2, lng: (window.observed.east - window.observed.west) / 2 };
+    } else if (++failedInRow >= DISTRICT_FAILED_VIEWS_IN_ROW) break;
+    // 첫 목록을 끝내 못 받은 화면은 앞 화면 크기로 자리를 어림해 본 것으로 치고(확인한 범위에는 넣지 않음), 구의 남은 곳을 계속 본다.
+    const observed = window.observed
+      ?? (half ? { south: focus.lat - half.lat, north: focus.lat + half.lat, west: focus.lng - half.lng, east: focus.lng + half.lng } : null);
+    if (!observed) break;
     if (window.complete) verified.push(observed);
     const gaps = remainingBounds(target, visited);
     if (!gaps.some(gap => gap.west < observed.east && gap.east > observed.west && gap.south < observed.north && gap.north > observed.south)) break;
@@ -327,7 +409,7 @@ export const ziptoss: Collector = {
     const catalog = knownStations();
     const stationPlans = ctx.areas.map((area) => ({ area, stations: stationsFor(area, catalog) }));
     const stations = [...new Map(stationPlans.flatMap((plan) => plan.stations.map((station) => [station.name, station] as const))).values()];
-    const stationResults = new Map<string, { ids: string[]; rejected: number }>();
+    const stationResults = new Map<string, { ids: string[]; rejected: number; capped: boolean }>();
     const items: CollectedItem[] = [];
     let blocked = false;
     for (const { area, stations: plannedStations } of stationPlans) {
@@ -382,57 +464,29 @@ export const ziptoss: Collector = {
       const pairs = raws.map((raw) => ({ raw, listing: normalize(raw) })).filter((x): x is { raw: any; listing: NormalizedListing } => !!x.listing);
       const listings = pairs.map((x) => x.listing);
       const rejected = raws.length - listings.length;
-      stationResults.set(station.name, { ids: listings.map((listing) => listing.sourceId), rejected });
+      const capped = raws.length >= ZIPTOSS_STATION_PAGE_LIMIT;
+      stationResults.set(station.name, { ids: listings.map((listing) => listing.sourceId), rejected, capped });
       if (rejected) ctx.partial(`집토스 ${station.name}: 식별값을 읽지 못한 매물 ${rejected}건`);
 
-      // 지도가 뜨면 목록을 한 번 더 불러와 카드가 잠깐 회색 로딩 상태가 되므로, 그게 끝나고 글자가 찬 카드가 보일 때까지 기다린다.
+      // 읽은 매물만큼 카드 링크(/room/열쇠)가 화면에 보일 때까지 기다린다(최대 10초).
       await page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => {});
-      await page
-        .waitForFunction(() => Array.from(document.querySelectorAll('ul li')).filter((li) => /㎡/.test((li as HTMLElement).innerText)).length > 3, null, { timeout: 10000 })
-        .catch(() => {});
+      if (listings.length) {
+        await page
+          .waitForFunction((n) => document.querySelectorAll('a[href*="/room/"]').length >= n, listings.length, { timeout: 10000 })
+          .catch(() => {});
+      }
 
-      // 위쪽 카드(ul > li)는 링크 없이 클릭으로 열리므로 면적, 가격으로 짝을 짓고, 아래쪽 표는 매물 링크로 짝을 짓는다.
-      const summaries = listings.map((l) => ({
-        id: l.sourceId,
-        key: ziptossKey(l.sourceId),
-        area: l.areaM2,
-        prices: l.prices.map((p) => ({ amount: p.deposit ?? p.price, monthly: p.monthly })),
-      }));
-      // 위쪽 카드는 일부 매물만 보여 주므로 세지 않고, 매물이 다 나오는 아래쪽 표에서 몇 건을 찾았는지만 센다.
-      const tableRows = await page.evaluate((list) => {
-        const parseMoney = (s: string) => {
-          const m = s.replace(/[,\s]/g, '').match(/^(?:(\d+)억)?(\d+)?$/);
-          return m ? Number(m[1] ?? 0) * 10000 + Number(m[2] ?? 0) : null;
-        };
-        let rows = 0;
-        for (const card of Array.from(document.querySelectorAll<HTMLElement>('li'))) {
-          if (card.closest('table') || !card.querySelector('[style*="background-image"]')) continue;
-          const text = card.innerText;
-          const area = Number(text.match(/(\d+(?:\.\d+)?)\s*㎡/)?.[1] ?? NaN);
-          const price = text.match(/(월세|전세|매매|단기)\s*([\d억,]+)(?:\s*\/\s*([\d,]+))?/);
-          if (!price || Number.isNaN(area)) continue;
-          const amount = parseMoney(price[2]);
-          const monthly = price[3] ? Number(price[3].replace(/,/g, '')) : null;
-          const hit = list.find((it) => it.area != null && Math.abs(it.area - area) < 0.05 && it.prices.some((p) => p.amount === amount && (p.monthly ?? null) === monthly));
-          if (hit) card.setAttribute('data-hnw-id', hit.id);
-        }
-        for (const it of list) {
-          const cell = document.querySelector(`a[href*="propertyKey=${it.key}"]`)?.closest('tr')?.querySelector('td');
-          if (cell) {
-            cell.setAttribute('data-hnw-row', it.id);
-            rows += 1;
-          }
-        }
-        return rows;
-      }, summaries);
+      // 매물 카드는 /room/<열쇠> 링크라서 열쇠(ziptossKey)로 짝을 짓는다.
+      const marked = await page
+        .evaluate(markRoomCards, listings.map((l) => ({ id: l.sourceId, key: ziptossKey(l.sourceId) })))
+        .catch(() => 0);
 
       const tones = ctx.classify(listings);
       await session.badges(listings.map((l) => ({ selector: `[data-hnw-id="${l.sourceId}"]`, tone: tones.get(l.sourceId) ?? 'new' })), 60);
-      await session.badges(listings.map((l) => ({ selector: `[data-hnw-row="${l.sourceId}"]`, tone: tones.get(l.sourceId) ?? 'new' })));
       await session.pause(800);
       const shot = await session.screenshot('ziptoss', station.name);
 
-      // 창으로 볼 때는 페이지를 끝까지 천천히 내려서, 아래쪽 표의 매물까지 전부 배지가 붙은 걸 보여 준다.
+      // 창으로 볼 때는 페이지를 천천히 내려서, 매물 카드마다 배지가 붙은 걸 보여 준다.
       if (session.visible) {
         const height = await page.evaluate(() => document.documentElement.scrollHeight);
         const steps = Math.min(Math.ceil(height / 700), 25);
@@ -444,14 +498,12 @@ export const ziptoss: Collector = {
       }
 
       for (const { raw, listing } of pairs) items.push({ listing, raw, pageUrl: url, screenshot: shot });
-      // 표에서 못 찾은 매물도 저장은 되고 화면에 배지만 안 붙는다. 그런 매물이 있을 때만 덧붙인다.
-      const missing = listings.length - tableRows;
-      const note = missing <= 0 ? '' : tableRows === 0
-        ? ', 화면 표에서 하나도 찾지 못해 배지를 못 붙임(화면 구조가 바뀌었을 수 있음)'
-        : `, 그중 ${missing}건은 화면 표에서 찾지 못해 배지를 못 붙임`;
-      ctx.log(`집토스: ${station.name} ${listings.length}건 읽음${note}`);
+      ctx.log(stationReadLine(station.name, raws.length, listings.length, marked));
       await session.pause(PAGE_DELAY_MS);
     }
+    // 상한만큼 담아 온 역 페이지는 매물이 더 있을 수 있으므로, 이번 결과에 안 보인 매물을 '사라짐'으로 두지 않게 한다.
+    const cappedPages = [...stationResults.values()].filter((page) => page.capped).length;
+    if (cappedPages) ctx.partial(`집토스 역 페이지 ${cappedPages}곳은 매물을 ${ZIPTOSS_STATION_PAGE_LIMIT}건까지만 보여 줘서 일부만 읽음`, false);
     const districtsVerified = new Set<number>();
     const seen = new Set(items.map(({ listing }) => listing.sourceId));
     for (const area of ctx.areas) {
@@ -474,6 +526,8 @@ export const ziptoss: Collector = {
       if (!plannedStations.length) reasons.push('조회할 역을 찾지 못함');
       else if (read.length < plannedStations.length) reasons.push(`목록을 못 읽은 역 페이지 ${plannedStations.length - read.length}곳`);
       if (rejected) reasons.push(`식별값을 읽지 못한 매물 ${rejected}건`);
+      const capped = read.filter((page) => page.capped).length;
+      if (capped) reasons.push(`역 페이지가 매물을 ${ZIPTOSS_STATION_PAGE_LIMIT}건까지만 보여 줘서 ${capped}곳은 일부만 읽음`);
       if (area.region && !districtsVerified.has(area.id)) reasons.push('역 페이지로 구나 동 전체 범위를 확인할 수 없음');
       ctx.coverage?.({
         areaId: area.id, areaName: area.name, category: 'station-pages', label: '역 페이지',
